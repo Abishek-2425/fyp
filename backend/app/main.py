@@ -22,6 +22,7 @@ try:
         extract_text,
         validate_file_signature,
     )
+    from backend.app.retrieval import RetrievalService, create_retrieval_service
 except ImportError:
     from app.chunking import (
         ChunkingConfig,
@@ -36,6 +37,7 @@ except ImportError:
         extract_text,
         validate_file_signature,
     )
+    from app.retrieval import RetrievalService, create_retrieval_service
 
 app = FastAPI(
     title="Multilingual Voice Assistant API",
@@ -53,6 +55,24 @@ def get_document_storage_dir() -> Path:
         path = Path(__file__).resolve().parent.parent / "data" / "documents"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def get_index_storage_dir() -> Path:
+    """Resolve and ensure the vector index storage directory exists."""
+    storage_path = os.getenv("INDEX_STORAGE_DIR")
+    if storage_path:
+        path = Path(storage_path)
+    else:
+        path = Path(__file__).resolve().parent.parent / "data" / "index"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_retrieval_service(
+    index_dir: Path = Depends(get_index_storage_dir),
+) -> RetrievalService:
+    """FastAPI dependency resolving the RetrievalService instance."""
+    return create_retrieval_service(index_dir=index_dir)
 
 
 def _safe_remove_file(file_path: Path) -> None:
@@ -108,6 +128,48 @@ class ChunkResponse(BaseModel):
     chunks: List[Dict[str, Any]]
 
 
+class IndexDocumentResponse(BaseModel):
+    message: str
+    document_id: str
+    filename: str
+    chunks_indexed: int
+    total_chunks_in_index: int
+    total_documents_in_index: int
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    top_k: int = Field(default=5, ge=1)
+    min_score: Optional[float] = None
+
+
+class SearchResultItem(BaseModel):
+    chunk_id: str
+    document_id: str
+    text: str
+    similarity_score: float
+    filename: str
+    file_type: str
+    page_numbers: Optional[List[int]] = None
+    paragraph_numbers: Optional[List[int]] = None
+    table_references: Optional[List[Dict[str, int]]] = None
+    source_sections: Optional[List[Dict[str, Any]]] = None
+
+
+class SearchResponse(BaseModel):
+    query: str
+    total_results: int
+    results: List[SearchResultItem]
+
+
+class IndexStatusResponse(BaseModel):
+    total_chunks: int
+    total_documents: int
+    embedding_dimension: int
+    model_name: str
+    document_ids: List[str]
+
+
 @app.get("/", response_model=RootResponse)
 def root():
     return {
@@ -148,7 +210,6 @@ async def upload_document(
             detail="Only PDF and DOCX files are supported.",
         )
 
-    # Stream file into memory while enforcing max size limit
     chunk_size = 64 * 1024  # 64 KB
     total_size = 0
     content_chunks = []
@@ -173,19 +234,16 @@ async def upload_document(
 
     full_content = b"".join(content_chunks)
 
-    # Validate file signature / magic bytes
     if not validate_file_signature(full_content[:2048], extension):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid file content: The file does not match the expected {extension.upper()} format.",
         )
 
-    # Generate secure UUID-based storage filename
     storage_id = uuid.uuid4().hex
     stored_filename = f"{storage_id}{extension}"
     target_path = storage_dir / stored_filename
 
-    # Save to storage directory
     try:
         with open(target_path, "wb") as f:
             f.write(full_content)
@@ -195,7 +253,6 @@ async def upload_document(
             detail=f"Failed to save document to storage: {exc}",
         )
 
-    # Process and extract text
     try:
         extraction_result = extract_text(
             target_path, original_filename=sanitized_filename
@@ -213,7 +270,6 @@ async def upload_document(
             detail=f"Failed to process document: {exc}",
         )
 
-    # Process chunking
     try:
         chunks = chunk_extraction_result(
             extraction_result,
@@ -294,3 +350,94 @@ def chunk_content(request: ChunkRequest):
         "chunk_overlap": config.chunk_overlap,
         "chunks": [c.to_dict() for c in chunks],
     }
+
+
+@app.post(
+    "/documents/{document_id}/index",
+    response_model=IndexDocumentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Index an uploaded document into the FAISS vector store",
+)
+def index_document_endpoint(
+    document_id: str,
+    storage_dir: Path = Depends(get_document_storage_dir),
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
+):
+    """Index a previously uploaded document into FAISS with multilingual embeddings."""
+    try:
+        result = retrieval_service.index_document(
+            document_id=document_id,
+            storage_dir=storage_dir,
+        )
+        return {
+            "message": "Document indexed successfully into FAISS vector store",
+            **result,
+        }
+    except FileNotFoundError as fnf_err:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(fnf_err),
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to index document: {exc}",
+        )
+
+
+@app.post(
+    "/documents/search",
+    response_model=SearchResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Search indexed documents using multilingual semantic similarity",
+)
+def search_documents_endpoint(
+    request: SearchRequest,
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
+):
+    """Search indexed document chunks across Tamil, Hindi, and English using cosine similarity."""
+    if not request.query or not request.query.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Search query cannot be empty or whitespace.",
+        )
+
+    try:
+        results = retrieval_service.search(
+            query=request.query,
+            top_k=request.top_k,
+            min_score=request.min_score,
+        )
+        return {
+            "query": request.query.strip(),
+            "total_results": len(results),
+            "results": results,
+        }
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to perform semantic search: {exc}",
+        )
+
+
+@app.get(
+    "/index/status",
+    response_model=IndexStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get FAISS vector index status and statistics",
+)
+def get_index_status_endpoint(
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
+):
+    """Return vector index statistics including total indexed chunks and document IDs."""
+    return retrieval_service.get_status()
