@@ -125,3 +125,21 @@ coverage.xml
 .Trashes
 ehthumbs.db
 Desktop.ini
+
+# Python environment
+.venv/
+__pycache__/
+*.py[cod]
+
+# Environment variables and secrets
+.env
+
+# Uploaded documents and generated indexes
+backend/data/documents/*
+!backend/data/documents/.gitkeep
+backend/data/index/*
+!backend/data/index/.gitkeep
+
+# Test and tooling caches
+.pytest_cache/
+.mypy_cache/
