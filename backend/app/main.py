@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional
 import uuid
 
@@ -18,7 +19,7 @@ try:
 except ImportError:
     pass
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 
 try:
@@ -42,6 +43,15 @@ try:
         create_rag_service,
     )
     from backend.app.retrieval import RetrievalService, create_retrieval_service
+    from backend.app.transcription import (
+        MAX_AUDIO_SIZE_BYTES,
+        SUPPORTED_AUDIO_EXTENSIONS,
+        BaseTranscriptionService,
+        TranscriptionError,
+        get_transcription_service,
+        validate_audio_signature,
+        validate_language as validate_audio_language,
+    )
 except ImportError:
     from app.chunking import (
         ChunkingConfig,
@@ -63,6 +73,15 @@ except ImportError:
         create_rag_service,
     )
     from app.retrieval import RetrievalService, create_retrieval_service
+    from app.transcription import (
+        MAX_AUDIO_SIZE_BYTES,
+        SUPPORTED_AUDIO_EXTENSIONS,
+        BaseTranscriptionService,
+        TranscriptionError,
+        get_transcription_service,
+        validate_audio_signature,
+        validate_language as validate_audio_language,
+    )
 
 app = FastAPI(
     title="Multilingual Voice Assistant API",
@@ -232,6 +251,24 @@ class AskResponse(BaseModel):
     model: str
     verified_citations: List[int]
     unverified_citations: List[int]
+
+
+class TranscriptionSegment(BaseModel):
+    id: int
+    start: float
+    end: float
+    text: str
+
+
+class TranscriptionResponse(BaseModel):
+    text: str
+    language: str
+    language_code: str
+    duration: float
+    segments: List[TranscriptionSegment] = []
+    model: str
+    device: str
+
 
 
 
@@ -558,4 +595,105 @@ def ask_question_endpoint(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to generate answer: {err_msg}",
         )
+
+
+@app.post(
+    "/voice/transcribe",
+    response_model=TranscriptionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Transcribe uploaded speech audio using Whisper",
+)
+async def transcribe_audio_endpoint(
+    file: UploadFile = File(...),
+    language: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+    temperature: Optional[float] = Form(0.0),
+    transcription_service: BaseTranscriptionService = Depends(get_transcription_service),
+):
+    """Securely transcribe uploaded speech audio (WAV, MP3, M4A, OGG, FLAC, WEBM) supporting Tamil, English, and Hindi."""
+    if not file.filename or not file.filename.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An audio filename must be provided.",
+        )
+
+    sanitized_filename = Path(file.filename).name
+    extension = Path(sanitized_filename).suffix.lower()
+
+    if extension not in SUPPORTED_AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported audio format '{extension}'. Supported formats are: {', '.join(sorted(SUPPORTED_AUDIO_EXTENSIONS))}.",
+        )
+
+    try:
+        validate_audio_language(language)
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+
+    chunk_size = 64 * 1024  # 64 KB
+    total_size = 0
+    content_chunks = []
+
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_AUDIO_SIZE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Audio file size exceeds the {MAX_AUDIO_SIZE_BYTES // (1024 * 1024)} MB limit.",
+            )
+        content_chunks.append(chunk)
+
+    if total_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded audio file is empty.",
+        )
+
+    full_content = b"".join(content_chunks)
+
+    if not validate_audio_signature(full_content[:2048], extension):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid audio content: The file does not match the expected {extension.upper()} format.",
+        )
+
+    temp_dir = Path(tempfile.gettempdir()) / "whisper_uploads"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_file_path = temp_dir / f"transcribe_{uuid.uuid4().hex}{extension}"
+
+    try:
+        with open(temp_file_path, "wb") as f:
+            f.write(full_content)
+
+        result = transcription_service.transcribe(
+            audio_path=temp_file_path,
+            language=language,
+            prompt=prompt,
+            temperature=temperature or 0.0,
+        )
+        return result
+    except TranscriptionError as terr:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(terr),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Audio transcription failed: {exc}",
+        )
+    finally:
+        if temp_file_path.exists():
+            try:
+                temp_file_path.unlink()
+            except OSError:
+                pass
+
 

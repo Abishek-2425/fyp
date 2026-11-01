@@ -15,7 +15,15 @@ try:
 except ImportError:
     pass
 
-from backend.app import chunking, document_processor, embeddings, rag_service, retrieval, vector_store
+from backend.app import (
+    chunking,
+    document_processor,
+    embeddings,
+    rag_service,
+    retrieval,
+    transcription,
+    vector_store,
+)
 
 __all__ = [
     "chunking",
@@ -23,6 +31,7 @@ __all__ = [
     "embeddings",
     "rag_service",
     "retrieval",
+    "transcription",
     "vector_store",
 ]
 
