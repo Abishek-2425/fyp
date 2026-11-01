@@ -22,6 +22,12 @@ try:
         extract_text,
         validate_file_signature,
     )
+    from backend.app.rag_service import (
+        LLMGenerationError,
+        MissingAPIKeyError,
+        RAGService,
+        create_rag_service,
+    )
     from backend.app.retrieval import RetrievalService, create_retrieval_service
 except ImportError:
     from app.chunking import (
@@ -36,6 +42,12 @@ except ImportError:
         SUPPORTED_EXTENSIONS,
         extract_text,
         validate_file_signature,
+    )
+    from app.rag_service import (
+        LLMGenerationError,
+        MissingAPIKeyError,
+        RAGService,
+        create_rag_service,
     )
     from app.retrieval import RetrievalService, create_retrieval_service
 
@@ -73,6 +85,13 @@ def get_retrieval_service(
 ) -> RetrievalService:
     """FastAPI dependency resolving the RetrievalService instance."""
     return create_retrieval_service(index_dir=index_dir)
+
+
+def get_rag_service(
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
+) -> RAGService:
+    """FastAPI dependency resolving the RAGService instance."""
+    return create_rag_service(retrieval_service=retrieval_service)
 
 
 def _safe_remove_file(file_path: Path) -> None:
@@ -168,6 +187,39 @@ class IndexStatusResponse(BaseModel):
     embedding_dimension: int
     model_name: str
     document_ids: List[str]
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    language: Optional[str] = "english"
+    top_k: int = Field(default=5, ge=1)
+    document_id: Optional[str] = None
+    min_score: Optional[float] = None
+
+
+class SourceCitation(BaseModel):
+    source_index: int
+    chunk_id: str
+    document_id: str
+    filename: str
+    file_type: str
+    page_numbers: Optional[List[int]] = None
+    paragraph_numbers: Optional[List[int]] = None
+    table_references: Optional[List[Dict[str, int]]] = None
+    similarity_score: float
+    snippet: str
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    language: str
+    insufficient_evidence: bool
+    sources: List[SourceCitation]
+    model: str
+    verified_citations: List[int]
+    unverified_citations: List[int]
+
 
 
 @app.get("/", response_model=RootResponse)
@@ -441,3 +493,52 @@ def get_index_status_endpoint(
 ):
     """Return vector index statistics including total indexed chunks and document IDs."""
     return retrieval_service.get_status()
+
+
+@app.post(
+    "/assistant/ask",
+    response_model=AskResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Ask a question grounded in retrieved document evidence using Gemini",
+)
+def ask_question_endpoint(
+    request: AskRequest,
+    rag_service: RAGService = Depends(get_rag_service),
+):
+    """Answer questions grounded strictly in retrieved documents across Tamil, Hindi, and English."""
+    if not request.question or not request.question.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question cannot be empty or whitespace.",
+        )
+
+    try:
+        result = rag_service.answer_question(
+            question=request.question,
+            language=request.language or "english",
+            top_k=request.top_k,
+            document_id=request.document_id,
+            min_score=request.min_score,
+        )
+        return result
+    except MissingAPIKeyError as key_err:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(key_err),
+        )
+    except LLMGenerationError as gen_err:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(gen_err),
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate answer: {exc}",
+        )
+
