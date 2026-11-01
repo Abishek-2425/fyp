@@ -45,7 +45,6 @@ def test_docs_endpoint(client: TestClient):
 
 
 def test_upload_valid_pdf(client: TestClient, tmp_path: Path):
-    # Generate a valid PDF in memory
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 72), "Multilingual Assistant PDF Document")
@@ -68,10 +67,14 @@ def test_upload_valid_pdf(client: TestClient, tmp_path: Path):
     assert len(data["sections"]) == 1
     assert data["sections"][0]["page"] == 1
     assert data["character_count"] == len(data["text"])
+    # Verify chunk_summary added in Phase 4
+    assert "chunk_summary" in data
+    assert data["chunk_summary"]["total_chunks"] == 1
+    assert data["chunk_summary"]["chunk_size"] == 180
+    assert data["chunk_summary"]["chunk_overlap"] == 35
 
 
 def test_upload_valid_docx_with_table(client: TestClient):
-    # Generate a valid DOCX with paragraph and table in memory
     docx_doc = Document()
     docx_doc.add_paragraph("DOCX Overview Section")
     table = docx_doc.add_table(rows=2, cols=2)
@@ -103,6 +106,8 @@ def test_upload_valid_docx_with_table(client: TestClient):
     assert "Topic | Coverage" in data["text"]
     assert "Multilingual RAG | In Progress" in data["text"]
     assert data["character_count"] == len(data["text"])
+    assert "chunk_summary" in data
+    assert data["chunk_summary"]["total_chunks"] == 1
 
 
 def test_upload_unsupported_file(client: TestClient):
@@ -124,7 +129,6 @@ def test_upload_empty_file(client: TestClient):
 
 
 def test_upload_oversized_file(client: TestClient):
-    # File exceeds 10 MB limit (10 MB + 1024 bytes)
     ten_mb = 10 * 1024 * 1024
     oversized_bytes = b"%PDF-" + b"0" * (ten_mb + 1024)
 
@@ -137,7 +141,6 @@ def test_upload_oversized_file(client: TestClient):
 
 
 def test_upload_malformed_pdf_signature(client: TestClient):
-    # Extension says .pdf but content is not PDF
     response = client.post(
         "/documents/upload",
         files={"file": ("fake.pdf", b"NOT_A_PDF_STREAM", "application/pdf")},
@@ -147,7 +150,6 @@ def test_upload_malformed_pdf_signature(client: TestClient):
 
 
 def test_upload_malformed_pdf_corrupt_content(client: TestClient):
-    # Begins with PDF magic but corrupted
     response = client.post(
         "/documents/upload",
         files={"file": ("corrupt.pdf", b"%PDF-1.7 corrupted payload", "application/pdf")},
@@ -157,7 +159,6 @@ def test_upload_malformed_pdf_corrupt_content(client: TestClient):
 
 
 def test_upload_malformed_docx_signature(client: TestClient):
-    # Extension says .docx but content is plain text
     response = client.post(
         "/documents/upload",
         files={"file": ("fake.docx", b"NOT_A_DOCX_FILE", "application/octet-stream")},
@@ -167,7 +168,6 @@ def test_upload_malformed_docx_signature(client: TestClient):
 
 
 def test_upload_malformed_docx_not_opc(client: TestClient):
-    # Valid ZIP archive, but NOT an OPC Word document
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("test.txt", "just a text file")
@@ -182,7 +182,6 @@ def test_upload_malformed_docx_not_opc(client: TestClient):
 
 
 def test_upload_pdf_no_extractable_text(client: TestClient):
-    # Blank PDF with no text
     doc = pymupdf.open()
     doc.new_page()
     pdf_bytes = doc.tobytes()
@@ -197,7 +196,6 @@ def test_upload_pdf_no_extractable_text(client: TestClient):
 
 
 def test_upload_docx_no_extractable_text(client: TestClient):
-    # Blank DOCX with only whitespace
     docx_doc = Document()
     docx_doc.add_paragraph("   ")
     buf = io.BytesIO()
@@ -231,8 +229,73 @@ def test_upload_path_traversal_sanitization(client: TestClient):
     assert "\\" not in data["stored_filename"]
 
 
+def test_chunk_endpoint_raw_text(client: TestClient):
+    sample_text = (
+        "Multilingual retrieval augmented generation enables voice assistants to answer "
+        "questions accurately. Natural language understanding supports multiple domains."
+    )
+    payload = {
+        "text": sample_text,
+        "chunk_size": 15,
+        "chunk_overlap": 5,
+        "document_id": "test_api_chunk_doc",
+    }
+    response = client.post("/documents/chunk", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["document_id"] == "test_api_chunk_doc"
+    assert data["total_chunks"] >= 2
+    assert len(data["chunks"]) == data["total_chunks"]
+    first_chunk = data["chunks"][0]
+    assert first_chunk["chunk_id"] == "test_api_chunk_doc_chunk_0000"
+    assert first_chunk["word_count"] <= 15
+    assert first_chunk["character_count"] == len(first_chunk["text"])
+
+
+def test_chunk_endpoint_sections_multilingual(client: TestClient):
+    sections = [
+        {"page": 1, "text": "வணக்கம் உலகம். இது ஒரு மாதிரி உரை."},
+        {"page": 2, "text": "नमस्ते भारत। यह एक परीक्षण दस्तावेज़ है।"},
+    ]
+    payload = {
+        "sections": sections,
+        "filename": "multilingual_doc.pdf",
+        "file_type": ".pdf",
+        "chunk_size": 20,
+        "chunk_overlap": 5,
+    }
+    response = client.post("/documents/chunk", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total_chunks"] >= 1
+    chunk = data["chunks"][0]
+    assert "வணக்கம்" in chunk["text"]
+    assert "नमस्ते" in chunk["text"]
+    assert chunk["page_numbers"] == [1, 2]
+    assert chunk["filename"] == "multilingual_doc.pdf"
+    assert chunk["file_type"] == ".pdf"
+
+
+def test_chunk_endpoint_invalid_config(client: TestClient):
+    # Overlap must be strictly smaller than chunk_size
+    payload = {
+        "text": "Some sample text for validation testing.",
+        "chunk_size": 20,
+        "chunk_overlap": 25,
+    }
+    response = client.post("/documents/chunk", json=payload)
+    assert response.status_code == 400
+    assert "strictly smaller" in response.json()["detail"]
+
+
+def test_chunk_endpoint_empty_payload(client: TestClient):
+    payload = {}
+    response = client.post("/documents/chunk", json=payload)
+    assert response.status_code == 400
+    assert "Either non-empty 'text' or 'sections' must be provided" in response.json()["detail"]
+
+
 def test_real_storage_directory_unpolluted():
     real_storage_dir = Path("backend/data/documents")
     files = [f.name for f in real_storage_dir.iterdir() if f.is_file()]
     assert files == [".gitkeep"] or files == []
-

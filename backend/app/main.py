@@ -2,13 +2,20 @@
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import uuid
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 try:
+    from backend.app.chunking import (
+        ChunkingConfig,
+        DocumentChunk,
+        chunk_document_sections,
+        chunk_extraction_result,
+        chunk_text,
+    )
     from backend.app.document_processor import (
         MAX_FILE_SIZE_BYTES,
         SUPPORTED_EXTENSIONS,
@@ -16,6 +23,13 @@ try:
         validate_file_signature,
     )
 except ImportError:
+    from app.chunking import (
+        ChunkingConfig,
+        DocumentChunk,
+        chunk_document_sections,
+        chunk_extraction_result,
+        chunk_text,
+    )
     from app.document_processor import (
         MAX_FILE_SIZE_BYTES,
         SUPPORTED_EXTENSIONS,
@@ -58,6 +72,12 @@ class RootResponse(BaseModel):
     message: str
 
 
+class ChunkSummary(BaseModel):
+    total_chunks: int
+    chunk_size: int
+    chunk_overlap: int
+
+
 class DocumentUploadResponse(BaseModel):
     message: str
     filename: str
@@ -66,6 +86,26 @@ class DocumentUploadResponse(BaseModel):
     sections: List[Dict[str, Any]]
     text: str
     character_count: int
+    chunk_summary: Optional[ChunkSummary] = None
+
+
+class ChunkRequest(BaseModel):
+    text: Optional[str] = None
+    sections: Optional[List[Dict[str, Any]]] = None
+    document_id: Optional[str] = None
+    filename: Optional[str] = "document"
+    file_type: Optional[str] = ""
+    chunk_size: int = Field(default=180, ge=1)
+    chunk_overlap: int = Field(default=35, ge=0)
+    snap_to_sentences: bool = True
+
+
+class ChunkResponse(BaseModel):
+    document_id: str
+    total_chunks: int
+    chunk_size: int
+    chunk_overlap: int
+    chunks: List[Dict[str, Any]]
 
 
 @app.get("/", response_model=RootResponse)
@@ -86,13 +126,13 @@ def health_check():
     "/documents/upload",
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_200_OK,
-    summary="Upload and extract text from a PDF or DOCX document",
+    summary="Upload, extract text, and chunk a PDF or DOCX document",
 )
 async def upload_document(
     file: UploadFile = File(...),
     storage_dir: Path = Depends(get_document_storage_dir),
 ):
-    """Securely upload a document, validate size/type/content, store with a safe ID, and extract text."""
+    """Securely upload a document, validate size/type/content, store with a safe ID, extract text, and chunk."""
     if not file.filename or not file.filename.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -161,7 +201,6 @@ async def upload_document(
             target_path, original_filename=sanitized_filename
         )
     except ValueError as val_err:
-        # Clean up stored file if parsing or validation failed
         _safe_remove_file(target_path)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -174,6 +213,24 @@ async def upload_document(
             detail=f"Failed to process document: {exc}",
         )
 
+    # Process chunking
+    try:
+        chunks = chunk_extraction_result(
+            extraction_result,
+            document_id=storage_id,
+        )
+        chunk_summary = ChunkSummary(
+            total_chunks=len(chunks),
+            chunk_size=180,
+            chunk_overlap=35,
+        )
+    except Exception as exc:
+        _safe_remove_file(target_path)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to chunk document: {exc}",
+        )
+
     return {
         "message": "Document uploaded and processed successfully",
         "filename": extraction_result["filename"],
@@ -182,4 +239,58 @@ async def upload_document(
         "sections": extraction_result["sections"],
         "text": extraction_result["text"],
         "character_count": extraction_result["character_count"],
+        "chunk_summary": chunk_summary.model_dump(),
+    }
+
+
+@app.post(
+    "/documents/chunk",
+    response_model=ChunkResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Chunk raw text or structured document sections",
+)
+def chunk_content(request: ChunkRequest):
+    """Chunk input text or sections with configurable chunk size, overlap, and sentence boundary snapping."""
+    doc_id = request.document_id or uuid.uuid4().hex
+
+    try:
+        config = ChunkingConfig(
+            chunk_size=request.chunk_size,
+            chunk_overlap=request.chunk_overlap,
+            snap_to_sentences=request.snap_to_sentences,
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+
+    if request.sections:
+        chunks = chunk_document_sections(
+            sections=request.sections,
+            document_id=doc_id,
+            filename=request.filename or "document",
+            file_type=request.file_type or "",
+            config=config,
+        )
+    elif request.text and request.text.strip():
+        chunks = chunk_text(
+            text=request.text,
+            document_id=doc_id,
+            filename=request.filename or "document.txt",
+            file_type=request.file_type or ".txt",
+            config=config,
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either non-empty 'text' or 'sections' must be provided.",
+        )
+
+    return {
+        "document_id": doc_id,
+        "total_chunks": len(chunks),
+        "chunk_size": config.chunk_size,
+        "chunk_overlap": config.chunk_overlap,
+        "chunks": [c.to_dict() for c in chunks],
     }
