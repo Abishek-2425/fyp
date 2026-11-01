@@ -6,7 +6,7 @@ import threading
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 # Supported audio configurations
-DEFAULT_WHISPER_MODEL = "base"
+DEFAULT_WHISPER_MODEL = "small"
 MAX_AUDIO_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
 
 SUPPORTED_AUDIO_EXTENSIONS = {

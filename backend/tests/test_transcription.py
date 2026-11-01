@@ -176,6 +176,23 @@ def test_mock_transcription_service_exception():
         mock_svc.transcribe("dummy.wav")
 
 
+def test_whisper_service_model_resolution_and_override(monkeypatch):
+    """Verify Whisper resolves 'small' as default when WHISPER_MODEL_SIZE is absent, and honors overrides."""
+    # 1. When absent
+    monkeypatch.delenv("WHISPER_MODEL_SIZE", raising=False)
+    svc_default = WhisperTranscriptionService()
+    assert svc_default.model_name == "small"
+
+    # 2. When environment override is provided
+    monkeypatch.setenv("WHISPER_MODEL_SIZE", "base")
+    svc_env = WhisperTranscriptionService()
+    assert svc_env.model_name == "base"
+
+    # 3. When explicit constructor argument is passed
+    svc_explicit = WhisperTranscriptionService(model_name="medium")
+    assert svc_explicit.model_name == "medium"
+
+
 def test_whisper_service_nonexistent_file():
     svc = WhisperTranscriptionService()
     with pytest.raises(FileNotFoundError, match="was not found"):

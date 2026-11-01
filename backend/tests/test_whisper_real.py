@@ -48,9 +48,10 @@ def test_real_whisper_transcription():
         tmp_path = Path(tmp.name)
 
     try:
-        # Use tiny or base model for fast test execution
-        model_size = os.getenv("WHISPER_MODEL_SIZE", "tiny")
-        svc = WhisperTranscriptionService(model_name=model_size)
+        # Verify default model resolves to small unless overridden
+        expected_model = os.getenv("WHISPER_MODEL_SIZE", "small")
+        svc = WhisperTranscriptionService()
+        assert svc.model_name == expected_model
 
         result = svc.transcribe(tmp_path, language="en")
         assert result is not None
@@ -58,7 +59,7 @@ def test_real_whisper_transcription():
         assert result["language"] == "English"
         assert result["language_code"] == "en"
         assert result["duration"] >= 0.0
-        assert result["model"] == model_size
+        assert result["model"] == expected_model
         assert result["device"] in ("cuda", "cpu")
     finally:
         if tmp_path.exists():
