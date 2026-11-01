@@ -5,6 +5,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import uuid
 
+# Ensure project-root .env is loaded if available
+try:
+    from dotenv import load_dotenv
+
+    _project_root = Path(__file__).resolve().parent.parent.parent
+    _env_path = _project_root / ".env"
+    if _env_path.is_file():
+        load_dotenv(dotenv_path=_env_path)
+    else:
+        load_dotenv()
+except ImportError:
+    pass
+
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 
@@ -537,8 +550,12 @@ def ask_question_endpoint(
             detail=str(val_err),
         )
     except Exception as exc:
+        err_msg = str(exc)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in err_msg:
+            err_msg = err_msg.replace(api_key, "[REDACTED_API_KEY]")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate answer: {exc}",
+            detail=f"Failed to generate answer: {err_msg}",
         )
 

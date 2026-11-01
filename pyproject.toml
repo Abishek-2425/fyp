@@ -6,4 +6,8 @@ pythonpath = [
 testpaths = [
     "backend/tests"
 ]
+markers = [
+    "live: live integration tests making external API calls",
+]
+
 
