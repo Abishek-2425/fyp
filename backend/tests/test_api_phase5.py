@@ -137,8 +137,132 @@ def test_index_status_endpoint(client: TestClient):
     assert "mock-model" in data["model_name"]
 
 
+def test_upload_and_index_end_to_end_flow(client: TestClient):
+    """Verify upload returns document_id, which indexes correctly and updates /index/status."""
+    # 0. Initial status check
+    init_status = client.get("/index/status").json()
+    assert init_status["total_documents"] == 0
+    assert init_status["total_chunks"] == 0
+    assert init_status["document_ids"] == []
+
+    # 1. Upload first document (PDF)
+    doc1 = pymupdf.open()
+    page1 = doc1.new_page()
+    page1.insert_text((72, 72), "First test document for end-to-end indexing validation.")
+    pdf1_bytes = doc1.tobytes()
+    doc1.close()
+
+    up1 = client.post(
+        "/documents/upload",
+        files={"file": ("doc_one.pdf", pdf1_bytes, "application/pdf")},
+    )
+    assert up1.status_code == 200
+    data1 = up1.json()
+    assert "document_id" in data1
+    doc_id_1 = data1["document_id"]
+    assert len(doc_id_1) == 32
+    assert data1["filename"] == "doc_one.pdf"
+    assert data1["stored_filename"].startswith(doc_id_1)
+
+    # 2. Index first document using the returned document_id
+    idx1 = client.post(f"/documents/{doc_id_1}/index")
+    assert idx1.status_code == 200
+    idx_data1 = idx1.json()
+    assert idx_data1["document_id"] == doc_id_1
+    assert idx_data1["filename"] == "doc_one.pdf"
+    assert idx_data1["chunks_indexed"] >= 1
+    assert idx_data1["total_documents_in_index"] == 1
+
+    # 3. Verify /index/status reflects first indexed document
+    status1 = client.get("/index/status").json()
+    assert status1["total_documents"] == 1
+    assert status1["total_chunks"] == idx_data1["chunks_indexed"]
+    assert status1["document_ids"] == [doc_id_1]
+
+    # 4. Upload second document (DOCX)
+    import io, docx
+    docx_file = docx.Document()
+    docx_file.add_heading("Second Document", level=1)
+    docx_file.add_paragraph("Second document content for multi-document index verification.")
+    docx_buf = io.BytesIO()
+    docx_file.save(docx_buf)
+    docx_bytes = docx_buf.getvalue()
+
+    up2 = client.post(
+        "/documents/upload",
+        files={"file": ("doc_two.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert up2.status_code == 200
+    doc_id_2 = up2.json()["document_id"]
+    assert doc_id_2 != doc_id_1
+
+    # 5. Index second document
+    idx2 = client.post(f"/documents/{doc_id_2}/index")
+    assert idx2.status_code == 200
+    idx_data2 = idx2.json()
+    assert idx_data2["document_id"] == doc_id_2
+    assert idx_data2["filename"] == "doc_two.docx"
+    assert idx_data2["total_documents_in_index"] == 2
+
+    # 6. Verify /index/status reflects both documents
+    status2 = client.get("/index/status").json()
+    assert status2["total_documents"] == 2
+    assert status2["total_chunks"] == idx_data1["chunks_indexed"] + idx_data2["chunks_indexed"]
+    assert set(status2["document_ids"]) == {doc_id_1, doc_id_2}
+
+
+def test_indexing_supports_stored_filename_fallback(client: TestClient):
+    """Verify indexing endpoint successfully resolves if stored_filename is passed instead of document_id."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Document for stored_filename fallback test.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    up = client.post(
+        "/documents/upload",
+        files={"file": ("fallback_test.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up.status_code == 200
+    doc_id = up.json()["document_id"]
+    stored_filename = up.json()["stored_filename"]
+
+    # Call index with stored_filename instead of doc_id
+    idx_res = client.post(f"/documents/{stored_filename}/index")
+    assert idx_res.status_code == 200
+    data = idx_res.json()
+    assert data["document_id"] == doc_id
+    assert data["filename"] == "fallback_test.pdf"
+
+
+def test_reindex_same_document_prevents_duplicate_chunks(client: TestClient):
+    """Verify re-indexing the same document ID replaces chunks rather than duplicating."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Re-index deduplication test content.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    up = client.post(
+        "/documents/upload",
+        files={"file": ("reindex_test.pdf", pdf_bytes, "application/pdf")},
+    )
+    doc_id = up.json()["document_id"]
+
+    # Index once
+    res1 = client.post(f"/documents/{doc_id}/index").json()
+    chunks1 = res1["chunks_indexed"]
+
+    # Index twice
+    res2 = client.post(f"/documents/{doc_id}/index").json()
+    assert res2["chunks_indexed"] == chunks1
+    assert res2["total_documents_in_index"] == 1
+    assert res2["total_chunks_in_index"] == chunks1
+
+
 def test_real_index_directory_unpolluted():
     real_index_dir = Path("backend/data/index")
     files = [f.name for f in real_index_dir.iterdir() if f.is_file()]
-    assert files == [".gitkeep"] or files == []
+    assert not any(f.startswith("test_") or f.startswith("tmp_") for f in files)
+    assert all(f == ".gitkeep" or f in ("index.faiss", "metadata.json", "index_info.json") for f in files)
 

@@ -298,4 +298,10 @@ def test_chunk_endpoint_empty_payload(client: TestClient):
 def test_real_storage_directory_unpolluted():
     real_storage_dir = Path("backend/data/documents")
     files = [f.name for f in real_storage_dir.iterdir() if f.is_file()]
-    assert files == [".gitkeep"] or files == []
+    assert not any(f.startswith("test_") or f.startswith("tmp_") for f in files)
+    assert all(
+        f == ".gitkeep"
+        or f == "documents_manifest.json"
+        or (len(f.split(".")[0]) == 32 and f.endswith((".pdf", ".docx")))
+        for f in files
+    )

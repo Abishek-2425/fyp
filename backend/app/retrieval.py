@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 try:
     from backend.app.chunking import ChunkingConfig, DocumentChunk, chunk_extraction_result
     from backend.app.document_processor import SUPPORTED_EXTENSIONS, extract_text
+    from backend.app.document_store import get_document_registry
     from backend.app.embeddings import (
         BaseEmbeddingService,
         SentenceTransformerEmbeddingService,
@@ -16,6 +17,7 @@ try:
 except ImportError:
     from app.chunking import ChunkingConfig, DocumentChunk, chunk_extraction_result
     from app.document_processor import SUPPORTED_EXTENSIONS, extract_text
+    from app.document_store import get_document_registry
     from app.embeddings import (
         BaseEmbeddingService,
         SentenceTransformerEmbeddingService,
@@ -46,26 +48,50 @@ class RetrievalService:
         if not clean_doc_id:
             raise ValueError("Document ID cannot be empty.")
 
-        # Locate file matching document_id in storage_dir
+        registry = get_document_registry(storage_dir)
+        doc_record = registry.get_document(clean_doc_id)
+
         found_path: Optional[Path] = None
-        for ext in SUPPORTED_EXTENSIONS:
-            candidate = storage_dir / f"{clean_doc_id}{ext}"
-            if candidate.is_file():
-                found_path = candidate
-                break
+        original_filename: Optional[str] = None
+        canonical_doc_id: str = clean_doc_id
+
+        if doc_record:
+            stored_name = doc_record.get("stored_filename", "")
+            target_file = storage_dir / stored_name
+            if target_file.is_file():
+                found_path = target_file
+                original_filename = doc_record.get("filename", target_file.name)
+                canonical_doc_id = doc_record.get("document_id", clean_doc_id)
+
+        if not found_path:
+            # Fallback for direct disk files or extensions
+            for ext in SUPPORTED_EXTENSIONS:
+                candidate = storage_dir / f"{clean_doc_id}{ext}"
+                if candidate.is_file():
+                    found_path = candidate
+                    original_filename = candidate.name
+                    canonical_doc_id = candidate.stem
+                    break
+
+            if not found_path:
+                direct = storage_dir / clean_doc_id
+                if direct.is_file() and direct.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    found_path = direct
+                    original_filename = direct.name
+                    canonical_doc_id = direct.stem
 
         if not found_path:
             raise FileNotFoundError(
                 f"Document with ID '{clean_doc_id}' was not found in storage directory."
             )
 
-        # 1. Extract text and sections
-        extraction_result = extract_text(found_path)
+        # 1. Extract text and sections with preserved original filename
+        extraction_result = extract_text(found_path, original_filename=original_filename)
 
         # 2. Chunk document
         chunks = chunk_extraction_result(
             extraction_result,
-            document_id=clean_doc_id,
+            document_id=canonical_doc_id,
             config=config,
         )
 
@@ -82,14 +108,20 @@ class RetrievalService:
         indexed_count = self.vector_store.add_chunks(
             chunks=chunks,
             embeddings=embeddings,
-            document_id=clean_doc_id,
+            document_id=canonical_doc_id,
+        )
+
+        # 5. Mark as indexed in document registry
+        registry.mark_as_indexed(
+            document_id=canonical_doc_id,
+            chunks_indexed=indexed_count,
         )
 
         status_info = self.vector_store.get_status()
 
         return {
-            "document_id": clean_doc_id,
-            "filename": extraction_result.get("filename", found_path.name),
+            "document_id": canonical_doc_id,
+            "filename": original_filename or extraction_result.get("filename", found_path.name),
             "chunks_indexed": indexed_count,
             "total_chunks_in_index": status_info["total_chunks"],
             "total_documents_in_index": status_info["total_documents"],

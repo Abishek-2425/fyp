@@ -36,6 +36,10 @@ try:
         extract_text,
         validate_file_signature,
     )
+    from backend.app.document_store import (
+        generate_document_id,
+        get_document_registry,
+    )
     from backend.app.rag_service import (
         LLMGenerationError,
         MissingAPIKeyError,
@@ -76,6 +80,10 @@ except ImportError:
         SUPPORTED_EXTENSIONS,
         extract_text,
         validate_file_signature,
+    )
+    from app.document_store import (
+        generate_document_id,
+        get_document_registry,
     )
     from app.rag_service import (
         LLMGenerationError,
@@ -173,6 +181,7 @@ class ChunkSummary(BaseModel):
 
 class DocumentUploadResponse(BaseModel):
     message: str
+    document_id: str
     filename: str
     stored_filename: str
     extension: str
@@ -369,8 +378,8 @@ async def upload_document(
             detail=f"Invalid file content: The file does not match the expected {extension.upper()} format.",
         )
 
-    storage_id = uuid.uuid4().hex
-    stored_filename = f"{storage_id}{extension}"
+    document_id = generate_document_id()
+    stored_filename = f"{document_id}{extension}"
     target_path = storage_dir / stored_filename
 
     try:
@@ -402,7 +411,7 @@ async def upload_document(
     try:
         chunks = chunk_extraction_result(
             extraction_result,
-            document_id=storage_id,
+            document_id=document_id,
         )
         chunk_summary = ChunkSummary(
             total_chunks=len(chunks),
@@ -416,8 +425,21 @@ async def upload_document(
             detail=f"Failed to chunk document: {exc}",
         )
 
+    # Register document metadata in persistent document store
+    registry = get_document_registry(storage_dir)
+    registry.register_document(
+        document_id=document_id,
+        filename=extraction_result["filename"],
+        stored_filename=stored_filename,
+        extension=extraction_result["extension"],
+        file_size=total_size,
+        character_count=extraction_result["character_count"],
+        chunk_summary=chunk_summary.model_dump(),
+    )
+
     return {
         "message": "Document uploaded and processed successfully",
+        "document_id": document_id,
         "filename": extraction_result["filename"],
         "stored_filename": stored_filename,
         "extension": extraction_result["extension"],

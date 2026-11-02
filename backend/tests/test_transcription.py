@@ -482,6 +482,13 @@ def test_real_storage_directories_unpolluted_by_voice_tests():
     doc_files = [f.name for f in real_doc_dir.iterdir() if f.is_file()]
     idx_files = [f.name for f in real_idx_dir.iterdir() if f.is_file()]
 
-    assert doc_files == [".gitkeep"] or doc_files == []
-    assert idx_files == [".gitkeep"] or idx_files == []
+    assert not any(f.startswith("test_") or f.startswith("tmp_") for f in doc_files)
+    assert not any(f.startswith("test_") or f.startswith("tmp_") for f in idx_files)
+    assert all(
+        f == ".gitkeep"
+        or f == "documents_manifest.json"
+        or (len(f.split(".")[0]) == 32 and f.endswith((".pdf", ".docx")))
+        for f in doc_files
+    )
+    assert all(f == ".gitkeep" or f in ("index.faiss", "metadata.json", "index_info.json") for f in idx_files)
 

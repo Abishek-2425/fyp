@@ -18,6 +18,7 @@ except ImportError:
 from backend.app import (
     chunking,
     document_processor,
+    document_store,
     embeddings,
     rag_service,
     retrieval,
@@ -29,6 +30,7 @@ from backend.app import (
 __all__ = [
     "chunking",
     "document_processor",
+    "document_store",
     "embeddings",
     "rag_service",
     "retrieval",
