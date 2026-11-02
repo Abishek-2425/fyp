@@ -19,7 +19,7 @@ try:
 except ImportError:
     pass
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
 try:
@@ -52,6 +52,17 @@ try:
         validate_audio_signature,
         validate_language as validate_audio_language,
     )
+    from backend.app.tts_service import (
+        AUDIO_MEDIA_TYPE,
+        BaseTTSService,
+        MAX_TTS_TEXT_LENGTH,
+        TTSError,
+        TTSModelLoadError,
+        TTSSynthesisError,
+        get_tts_service,
+        validate_language as validate_tts_language,
+        validate_text as validate_tts_text,
+    )
 except ImportError:
     from app.chunking import (
         ChunkingConfig,
@@ -81,6 +92,17 @@ except ImportError:
         get_transcription_service,
         validate_audio_signature,
         validate_language as validate_audio_language,
+    )
+    from app.tts_service import (
+        AUDIO_MEDIA_TYPE,
+        BaseTTSService,
+        MAX_TTS_TEXT_LENGTH,
+        TTSError,
+        TTSModelLoadError,
+        TTSSynthesisError,
+        get_tts_service,
+        validate_language as validate_tts_language,
+        validate_text as validate_tts_text,
     )
 
 app = FastAPI(
@@ -268,6 +290,11 @@ class TranscriptionResponse(BaseModel):
     segments: List[TranscriptionSegment] = []
     model: str
     device: str
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., description="Response text to synthesize into speech.")
+    language: str = Field(default="en", description="Target language: 'en', 'ta', or 'hi'.")
 
 
 
@@ -695,5 +722,113 @@ async def transcribe_audio_endpoint(
                 temp_file_path.unlink()
             except OSError:
                 pass
+
+
+@app.post(
+    "/voice/speak",
+    status_code=status.HTTP_200_OK,
+    summary="Synthesize response text into speech audio",
+    response_description="Synthesized audio in WAV format",
+    responses={
+        200: {
+            "content": {"audio/wav": {}},
+            "description": "Playable WAV audio stream",
+        },
+        400: {"description": "Invalid input text or unsupported language"},
+        500: {"description": "Speech synthesis or model loading failure"},
+    },
+)
+async def speak_text_endpoint(
+    request: Request,
+    tts_service: BaseTTSService = Depends(get_tts_service),
+):
+    """Synthesize speech audio (WAV) from text supporting English, Tamil, and Hindi."""
+    content_type = request.headers.get("content-type", "").lower()
+    raw_text: Optional[str] = None
+    raw_language: Optional[str] = None
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid JSON payload.",
+            )
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payload must be a JSON object with 'text' and 'language'.",
+            )
+        raw_text = body.get("text")
+        raw_language = body.get("language")
+    elif "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_text = form.get("text")
+        raw_language = form.get("language")
+    else:
+        # Attempt JSON first, fallback to form
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                raw_text = body.get("text")
+                raw_language = body.get("language")
+        except Exception:
+            try:
+                form = await request.form()
+                raw_text = form.get("text")
+                raw_language = form.get("language")
+            except Exception:
+                pass
+
+    # Validate text
+    try:
+        validated_text = validate_tts_text(raw_text)
+    except ValueError as text_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(text_err),
+        )
+
+    # Validate language
+    try:
+        lang_code, lang_title = validate_tts_language(raw_language)
+    except ValueError as lang_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(lang_err),
+        )
+
+    # Perform speech synthesis
+    try:
+        result = tts_service.synthesize(text=validated_text, language=lang_code)
+    except TTSModelLoadError as load_err:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"TTS model loading failed: {load_err}",
+        )
+    except TTSSynthesisError as synth_err:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Speech synthesis failed: {synth_err}",
+        )
+    except Exception as exc:
+        clean_msg = str(exc).split("\n")[0]
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Speech synthesis failed: {clean_msg}",
+        )
+
+    return Response(
+        content=result.audio_bytes,
+        media_type="audio/wav",
+        headers={
+            "Content-Disposition": f'inline; filename="synthesized_speech_{lang_code}.wav"',
+            "X-Audio-Duration": f"{result.duration:.2f}",
+            "X-Audio-Sample-Rate": str(result.sample_rate),
+            "X-Audio-Language": result.language_code,
+        },
+    )
+
 
 

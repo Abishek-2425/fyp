@@ -22,6 +22,7 @@ from backend.app import (
     rag_service,
     retrieval,
     transcription,
+    tts_service,
     vector_store,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "rag_service",
     "retrieval",
     "transcription",
+    "tts_service",
     "vector_store",
 ]
 
