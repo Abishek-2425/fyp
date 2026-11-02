@@ -15,6 +15,8 @@ from backend.app.tts_service import (
     AUDIO_MEDIA_TYPE,
     AUDIO_SAMPLE_RATE,
     CANONICAL_LANGUAGE_CODES,
+    DEFAULT_SENTENCE_PAUSE_SECONDS,
+    DEFAULT_SPEAKING_RATES,
     DEFAULT_TTS_ENGINE,
     MAX_TTS_TEXT_LENGTH,
     MMS_MODEL_MAP,
@@ -28,6 +30,9 @@ from backend.app.tts_service import (
     TTSSynthesisError,
     create_tts_service,
     get_tts_service,
+    resolve_sentence_pause_seconds,
+    resolve_speaking_rates,
+    split_into_sentences,
     validate_language,
     validate_text,
 )
@@ -368,4 +373,191 @@ def test_api_speak_synthesis_error():
         assert "D:\\" not in detail
 
     app.dependency_overrides.clear()
+
+
+# ============================================================================
+# Unit Tests: Sentence Splitting & Natural Pauses
+# ============================================================================
+
+
+def test_split_into_sentences_basic():
+    """Verify sentence splitting on basic punctuation and newlines."""
+    text = "First sentence. Second sentence! Third sentence? Fourth sentence."
+    sentences = split_into_sentences(text)
+    assert len(sentences) == 4
+    assert sentences[0] == "First sentence."
+    assert sentences[1] == "Second sentence!"
+    assert sentences[2] == "Third sentence?"
+    assert sentences[3] == "Fourth sentence."
+
+    # Test newline splitting
+    nl_text = "Line one.\nLine two.\n\nLine three."
+    nl_sentences = split_into_sentences(nl_text)
+    assert len(nl_sentences) == 3
+    assert nl_sentences[0] == "Line one."
+    assert nl_sentences[1] == "Line two."
+    assert nl_sentences[2] == "Line three."
+
+
+def test_split_into_sentences_abbreviations_and_decimals():
+    """Verify splitting does not break abbreviations, acronyms, decimals, or URLs."""
+    text = (
+        "Dr. Smith visited the U.S. at 10.5 a.m. for a meeting. "
+        "He purchased items, e.g., apples, etc. for $5.50 at https://example.com. "
+        "Is Prof. Oak attending? Yes, he is."
+    )
+    sentences = split_into_sentences(text)
+    assert len(sentences) == 4
+    assert sentences[0] == "Dr. Smith visited the U.S. at 10.5 a.m. for a meeting."
+    assert sentences[1] == "He purchased items, e.g., apples, etc. for $5.50 at https://example.com."
+    assert sentences[2] == "Is Prof. Oak attending?"
+    assert sentences[3] == "Yes, he is."
+
+
+def test_split_into_sentences_abbreviations_detail():
+    """Verify detailed abbreviation protection."""
+    text = "Contact Mr. Watson or Dr. John. Visit https://antigravity.ai or email test@example.com."
+    sentences = split_into_sentences(text)
+    assert len(sentences) == 2
+    assert sentences[0] == "Contact Mr. Watson or Dr. John."
+    assert sentences[1] == "Visit https://antigravity.ai or email test@example.com."
+
+
+def test_split_into_sentences_tamil_and_hindi():
+    """Verify sentence splitting on Tamil and Hindi terminal punctuation."""
+    # Tamil with . and ?
+    ta_text = "வணக்கம்! இது முதல் வாக்கியம். இது இரண்டாவது வாக்கியம்?"
+    ta_sentences = split_into_sentences(ta_text)
+    assert len(ta_sentences) == 3
+    assert ta_sentences[0] == "வணக்கம்!"
+    assert ta_sentences[1] == "இது முதல் வாக்கியம்."
+    assert ta_sentences[2] == "இது இரண்டாவது வாக்கியம்?"
+
+    # Hindi with danda (।) and double danda (॥)
+    hi_text = "नमस्ते! यह पहला वाक्य है। क्या यह दूसरा वाक्य है? हाँ, यह तीसरा वाक्य है॥"
+    hi_sentences = split_into_sentences(hi_text)
+    assert len(hi_sentences) == 4
+    assert hi_sentences[0] == "नमस्ते!"
+    assert hi_sentences[1] == "यह पहला वाक्य है।"
+    assert hi_sentences[2] == "क्या यह दूसरा वाक्य है?"
+    assert hi_sentences[3] == "हाँ, यह तीसरा वाक्य है॥"
+
+
+def test_split_into_sentences_edge_cases():
+    """Verify edge cases: empty, whitespace, None, single sentence without punctuation."""
+    assert split_into_sentences(None) == []
+    assert split_into_sentences("") == []
+    assert split_into_sentences("    \t\n  ") == []
+
+    # Single sentence with no terminal punctuation
+    single = "This is a single sentence without punctuation"
+    assert split_into_sentences(single) == [single]
+
+    # Sentence with ellipses
+    ellipsis_text = "Wait... what happened? Nothing."
+    ell_sentences = split_into_sentences(ellipsis_text)
+    assert len(ell_sentences) == 2
+    assert ell_sentences[0] == "Wait... what happened?"
+    assert ell_sentences[1] == "Nothing."
+
+
+# ============================================================================
+# Unit Tests: Speaking Rate & Pause Configuration
+# ============================================================================
+
+
+def test_resolve_speaking_rates_defaults():
+    """Verify default speaking rates: en=0.75, ta=1.0, hi=1.0."""
+    rates = resolve_speaking_rates()
+    assert rates["en"] == 0.75
+    assert rates["ta"] == 1.0
+    assert rates["hi"] == 1.0
+
+
+def test_resolve_speaking_rates_env_override(monkeypatch):
+    """Verify environment variables override speaking rate defaults."""
+    monkeypatch.setenv("TTS_SPEAKING_RATE_EN", "0.80")
+    monkeypatch.setenv("TTS_SPEAKING_RATE_TA", "1.10")
+    rates = resolve_speaking_rates()
+    assert rates["en"] == 0.80
+    assert rates["ta"] == 1.10
+    assert rates["hi"] == 1.0
+
+
+def test_resolve_speaking_rates_custom_dict():
+    """Verify custom dict overrides default speaking rates."""
+    rates = resolve_speaking_rates(custom_rates={"en": 0.65, "hindi": 0.90})
+    assert rates["en"] == 0.65
+    assert rates["hi"] == 0.90
+    assert rates["ta"] == 1.0
+
+
+def test_resolve_sentence_pause_seconds(monkeypatch):
+    """Verify sentence pause resolution with default, env, and custom values."""
+    # Default
+    assert resolve_sentence_pause_seconds() == DEFAULT_SENTENCE_PAUSE_SECONDS
+    assert resolve_sentence_pause_seconds() == 0.25
+
+    # Environment override
+    monkeypatch.setenv("TTS_SENTENCE_PAUSE_SECONDS", "0.30")
+    assert resolve_sentence_pause_seconds() == 0.30
+
+    # Explicit custom argument
+    assert resolve_sentence_pause_seconds(0.40) == 0.40
+    assert resolve_sentence_pause_seconds(0.0) == 0.0
+
+    # Negative value raises ValueError
+    with pytest.raises(ValueError, match="must be non-negative"):
+        resolve_sentence_pause_seconds(-0.1)
+
+
+# ============================================================================
+# Unit Tests: MockTTSService Rate Scaling & Pauses
+# ============================================================================
+
+
+def test_mock_tts_service_speaking_rate_scaling():
+    """Verify MockTTSService scales audio duration inversely with speaking_rate."""
+    svc = MockTTSService()
+
+    # English defaults to 0.75, so duration should be longer than rate=1.0
+    res_en_default = svc.synthesize("A fairly long sentence for testing duration scaling.", language="en")
+    res_en_fast = svc.synthesize("A fairly long sentence for testing duration scaling.", language="en", speaking_rate=1.0)
+    res_en_slow = svc.synthesize("A fairly long sentence for testing duration scaling.", language="en", speaking_rate=0.5)
+
+    assert res_en_slow.duration > res_en_default.duration
+    assert res_en_default.duration > res_en_fast.duration
+
+    # Tamil defaults to 1.0
+    res_ta = svc.synthesize("வணக்கம் இது ஒரு சோதனை வாக்கியம்.", language="ta")
+    assert svc.last_speaking_rate == 1.0
+
+    # Hindi defaults to 1.0
+    res_hi = svc.synthesize("नमस्ते यह एक परीक्षण वाक्य है।", language="hi")
+    assert svc.last_speaking_rate == 1.0
+
+
+def test_mock_tts_service_sentence_pauses():
+    """Verify multi-sentence text accumulates pause duration."""
+    svc = MockTTSService(sentence_pause_seconds=0.25)
+
+    single_sentence = "This is a single sentence for testing."
+    multi_sentence = "This is sentence one. This is sentence two. This is sentence three."
+
+    res_single = svc.synthesize(single_sentence, language="en", speaking_rate=1.0)
+    res_multi = svc.synthesize(multi_sentence, language="en", speaking_rate=1.0)
+
+    # Multi-sentence has 3 sentences -> 2 pauses = +0.50s added
+    assert res_multi.duration > res_single.duration
+
+
+def test_mock_tts_service_invalid_speaking_rate():
+    """Verify invalid speaking_rate (<= 0) raises ValueError."""
+    svc = MockTTSService()
+    with pytest.raises(ValueError, match="Speaking rate must be positive"):
+        svc.synthesize("Hello", language="en", speaking_rate=0.0)
+
+    with pytest.raises(ValueError, match="Speaking rate must be positive"):
+        svc.synthesize("Hello", language="en", speaking_rate=-0.5)
+
 
