@@ -1,9 +1,11 @@
 """Main FastAPI application module."""
 
+import base64
 import os
 from pathlib import Path
 import tempfile
 from typing import Any, Dict, List, Optional
+import urllib.parse
 import uuid
 
 # Ensure project-root .env is loaded if available
@@ -68,6 +70,15 @@ try:
         validate_language as validate_tts_language,
         validate_text as validate_tts_text,
     )
+    from backend.app.pipeline import (
+        EmptyTranscriptionError,
+        PipelineRAGError,
+        PipelineSTTError,
+        PipelineTTSError,
+        VoiceAssistantError,
+        VoiceAssistantPipeline,
+        create_voice_pipeline,
+    )
 except ImportError:
     from app.chunking import (
         ChunkingConfig,
@@ -114,6 +125,15 @@ except ImportError:
         validate_language as validate_tts_language,
         validate_text as validate_tts_text,
     )
+    from app.pipeline import (
+        EmptyTranscriptionError,
+        PipelineRAGError,
+        PipelineSTTError,
+        PipelineTTSError,
+        VoiceAssistantError,
+        VoiceAssistantPipeline,
+        create_voice_pipeline,
+    )
 
 app = FastAPI(
     title="Multilingual Voice Assistant API",
@@ -156,6 +176,19 @@ def get_rag_service(
 ) -> RAGService:
     """FastAPI dependency resolving the RAGService instance."""
     return create_rag_service(retrieval_service=retrieval_service)
+
+
+def get_voice_pipeline(
+    transcription_service: BaseTranscriptionService = Depends(get_transcription_service),
+    rag_service: RAGService = Depends(get_rag_service),
+    tts_service: BaseTTSService = Depends(get_tts_service),
+) -> VoiceAssistantPipeline:
+    """FastAPI dependency resolving the VoiceAssistantPipeline instance."""
+    return VoiceAssistantPipeline(
+        transcription_service=transcription_service,
+        rag_service=rag_service,
+        tts_service=tts_service,
+    )
 
 
 def _safe_remove_file(file_path: Path) -> None:
@@ -306,6 +339,21 @@ class TranscriptionResponse(BaseModel):
 class TTSRequest(BaseModel):
     text: str = Field(..., description="Response text to synthesize into speech.")
     language: str = Field(default="en", description="Target language: 'en', 'ta', or 'hi'.")
+
+
+class VoiceAssistantAudioResponse(BaseModel):
+    audio_base64: str
+    media_type: str = "audio/wav"
+    duration: float
+    sample_rate: int = 24000
+    language_code: str
+    model: str
+
+
+class VoiceAssistantResponse(BaseModel):
+    transcription: TranscriptionResponse
+    rag: AskResponse
+    audio: VoiceAssistantAudioResponse
 
 
 
@@ -874,6 +922,192 @@ async def speak_text_endpoint(
             "X-Audio-Model": result.model_name,
         },
     )
+
+
+@app.post(
+    "/voice/assistant",
+    status_code=status.HTTP_200_OK,
+    summary="End-to-end voice assistant: Audio in -> Gemini STT -> RAG -> Gemini TTS -> Audio out",
+    response_description="Voice assistant answer with metadata and synthesized audio",
+    responses={
+        200: {
+            "description": "Processed voice query with transcription, grounded RAG answer, citations, and synthesized audio",
+            "content": {
+                "application/json": {"schema": {"$ref": "#/components/schemas/VoiceAssistantResponse"}},
+                "audio/wav": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        400: {"description": "Invalid audio file, unsupported language, or empty speech"},
+        413: {"description": "Audio file exceeds maximum size limit"},
+        500: {"description": "Internal server error"},
+        502: {"description": "External AI service gateway error"},
+        503: {"description": "Gemini API key or service unavailable"},
+    },
+)
+async def voice_assistant_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    language: Optional[str] = Form(None),
+    top_k: Optional[int] = Form(5),
+    document_id: Optional[str] = Form(None),
+    min_score: Optional[float] = Form(None),
+    response_format: Optional[str] = Form("json"),
+    pipeline: VoiceAssistantPipeline = Depends(get_voice_pipeline),
+):
+    """Process an audio voice query end-to-end and return structured metadata and/or audio."""
+    if not file.filename or not file.filename.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An audio filename must be provided.",
+        )
+
+    sanitized_filename = Path(file.filename).name
+    extension = Path(sanitized_filename).suffix.lower()
+
+    if extension not in SUPPORTED_AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported audio format '{extension}'. Supported formats are: {', '.join(sorted(SUPPORTED_AUDIO_EXTENSIONS))}.",
+        )
+
+    if language is not None and str(language).strip():
+        try:
+            validate_audio_language(language)
+        except ValueError as val_err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(val_err),
+            )
+
+    chunk_size = 64 * 1024  # 64 KB
+    total_size = 0
+    content_chunks = []
+
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_AUDIO_SIZE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Audio file size exceeds the {MAX_AUDIO_SIZE_BYTES // (1024 * 1024)} MB limit.",
+            )
+        content_chunks.append(chunk)
+
+    if total_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded audio file is empty.",
+        )
+
+    full_content = b"".join(content_chunks)
+
+    if not validate_audio_signature(full_content[:2048], extension):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid audio content: The file does not match the expected {extension.upper()} format.",
+        )
+
+    temp_dir = Path(tempfile.gettempdir()) / "voice_assistant_uploads"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_file_path = temp_dir / f"voice_assist_{uuid.uuid4().hex}{extension}"
+
+    try:
+        with open(temp_file_path, "wb") as f:
+            f.write(full_content)
+
+        result = pipeline.process_voice_query(
+            audio_path=temp_file_path,
+            language=language,
+            top_k=top_k or 5,
+            document_id=document_id,
+            min_score=min_score,
+        )
+
+        # Check response preference: binary WAV stream vs JSON
+        accept_header = request.headers.get("accept", "").lower()
+        format_param = (response_format or "").strip().lower()
+        prefers_audio = format_param == "audio" or "audio/wav" in accept_header
+
+        if prefers_audio:
+            safe_text = urllib.parse.quote(result.transcription.get("text", "")[:200])
+            safe_answer = urllib.parse.quote(result.rag.get("answer", "")[:200])
+            citations_str = ",".join(str(c) for c in result.rag.get("verified_citations", []))
+            return Response(
+                content=result.audio.audio_bytes,
+                media_type="audio/wav",
+                headers={
+                    "Content-Disposition": f'inline; filename="assistant_response_{result.audio.language_code}.wav"',
+                    "X-Transcription-Text": safe_text,
+                    "X-Transcription-Language": result.transcription.get("language", "English"),
+                    "X-RAG-Language": result.rag.get("language", "English"),
+                    "X-RAG-Insufficient-Evidence": str(result.rag.get("insufficient_evidence", False)).lower(),
+                    "X-RAG-Verified-Citations": citations_str,
+                    "X-Audio-Duration": f"{result.audio.duration:.2f}",
+                    "X-Audio-Sample-Rate": str(result.audio.sample_rate),
+                    "X-Audio-Language": result.audio.language_code,
+                    "X-Audio-Model": result.audio.model_name,
+                },
+            )
+
+        # Return structured JSON containing metadata and base64 audio
+        audio_b64 = base64.b64encode(result.audio.audio_bytes).decode("ascii")
+        audio_resp = VoiceAssistantAudioResponse(
+            audio_base64=audio_b64,
+            media_type=result.audio.media_type,
+            duration=result.audio.duration,
+            sample_rate=result.audio.sample_rate,
+            language_code=result.audio.language_code,
+            model=result.audio.model_name,
+        )
+        return VoiceAssistantResponse(
+            transcription=TranscriptionResponse(**result.transcription),
+            rag=AskResponse(**result.rag),
+            audio=audio_resp,
+        )
+
+    except EmptyTranscriptionError as empty_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(empty_err),
+        )
+    except PipelineSTTError as stt_err:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(stt_err),
+        )
+    except PipelineRAGError as rag_err:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(rag_err),
+        )
+    except PipelineTTSError as tts_err:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(tts_err),
+        )
+    except (MissingAPIKeyError, TTSMissingAPIKeyError) as key_err:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(key_err),
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in err_msg:
+            err_msg = err_msg.replace(api_key, "[REDACTED_API_KEY]")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Voice assistant processing failed: {err_msg}",
+        )
+    finally:
+        _safe_remove_file(temp_file_path)
 
 
 

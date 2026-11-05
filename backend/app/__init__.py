@@ -25,6 +25,7 @@ from backend.app import (
     transcription,
     tts_service,
     vector_store,
+    pipeline,
 )
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "document_processor",
     "document_store",
     "embeddings",
+    "pipeline",
     "rag_service",
     "retrieval",
     "transcription",
