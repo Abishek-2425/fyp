@@ -8,12 +8,34 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
+# Ensure project-root .env is loaded if available
+try:
+    from dotenv import load_dotenv
+
+    _project_root = Path(__file__).resolve().parent.parent.parent
+    _env_path = _project_root / ".env"
+    if _env_path.is_file():
+        load_dotenv(dotenv_path=_env_path)
+    else:
+        load_dotenv()
+except ImportError:
+    pass
+
 # Supported TTS Configuration
-DEFAULT_TTS_ENGINE = "mms"
+DEFAULT_TTS_ENGINE = "gemini"
 DEFAULT_TTS_LANGUAGE = "en"
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+DEFAULT_GEMINI_TTS_VOICE = "Puck"
 MAX_TTS_TEXT_LENGTH = 2000  # Maximum characters per synthesis request
 AUDIO_SAMPLE_RATE = 16000
 AUDIO_MEDIA_TYPE = "audio/wav"
+
+# Language BCP-47 locale mapping for Gemini TTS
+LANGUAGE_BCP47_MAP: Dict[str, str] = {
+    "en": "en-US",
+    "ta": "ta-IN",
+    "hi": "hi-IN",
+}
 
 # Default speaking rates per language (1.0 = standard speed, <1.0 = slower/clearer)
 DEFAULT_SPEAKING_RATES: Dict[str, float] = {
@@ -206,6 +228,12 @@ class TTSModelLoadError(TTSError):
 
 class TTSSynthesisError(TTSError):
     """Raised when speech synthesis fails."""
+
+    pass
+
+
+class MissingAPIKeyError(TTSError, ValueError):
+    """Raised when GEMINI_API_KEY is missing or empty."""
 
     pass
 
@@ -530,6 +558,217 @@ class MockTTSService:
         return result
 
 
+def ensure_wav_audio(
+    data: bytes | str,
+    mime_type: Optional[str] = None,
+    default_sample_rate: int = 24000,
+) -> Tuple[bytes, float, int]:
+    """Ensure audio data is returned as standard RIFF WAV bytes with duration and sample rate.
+
+    Handles:
+    - Already-encoded RIFF WAV bytes
+    - Base64-encoded strings
+    - Raw PCM byte buffers
+    """
+    if isinstance(data, str):
+        import base64
+
+        data = base64.b64decode(data)
+
+    if not isinstance(data, (bytes, bytearray)):
+        raise TTSSynthesisError(f"Unexpected audio data type: {type(data).__name__}")
+
+    if len(data) == 0:
+        raise TTSSynthesisError("Received empty audio data from Gemini TTS API.")
+
+    sample_rate = default_sample_rate
+    if mime_type:
+        rate_match = re.search(r"rate=(\d+)", mime_type.lower())
+        if rate_match:
+            try:
+                sample_rate = int(rate_match.group(1))
+            except ValueError:
+                pass
+
+    # Check if already a valid RIFF WAVE
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        try:
+            import wave
+
+            with wave.open(io.BytesIO(data), "rb") as r:
+                framerate = r.getframerate()
+                nframes = r.getnframes()
+                duration = round(float(nframes) / float(framerate), 2) if framerate > 0 else 0.0
+                return bytes(data), duration, framerate
+        except Exception:
+            pass
+
+    # Package raw PCM into standard RIFF WAV (mono, 16-bit PCM)
+    import wave
+
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as w:
+        w.setnchannels(1)  # Mono
+        w.setsampwidth(2)  # 16-bit PCM (2 bytes per sample)
+        w.setframerate(sample_rate)
+        w.writeframes(data)
+
+    wav_bytes = out_buf.getvalue()
+    duration = round(len(data) / (sample_rate * 2), 2)
+    return wav_bytes, duration, sample_rate
+
+
+class GeminiTTSService:
+    """Production Text-to-Speech service powered by Google Gemini API (gemini-3.8-flash-tts)."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        voice_name: Optional[str] = None,
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model_name = (
+            model_name or os.getenv("GEMINI_TTS_MODEL") or DEFAULT_GEMINI_TTS_MODEL
+        )
+        self.voice_name = (
+            voice_name or os.getenv("GEMINI_TTS_VOICE") or DEFAULT_GEMINI_TTS_VOICE
+        )
+        self.timeout_seconds = timeout_seconds
+        self._client = None
+        self._lock = threading.RLock()
+
+    def _get_client(self):
+        """Lazy thread-safe initialization of Google GenAI client."""
+        current_api_key = self.api_key or os.getenv("GEMINI_API_KEY")
+        if not current_api_key or not current_api_key.strip():
+            raise MissingAPIKeyError(
+                "Gemini API key is not configured. Set the GEMINI_API_KEY environment variable."
+            )
+        if self._client is None or self.api_key != current_api_key:
+            with self._lock:
+                if self._client is None or self.api_key != current_api_key:
+                    try:
+                        from google import genai
+
+                        self.api_key = current_api_key.strip()
+                        self._client = genai.Client(api_key=self.api_key)
+                    except Exception as exc:
+                        raise TTSSynthesisError(
+                            f"Failed to initialize Google GenAI client: {exc}"
+                        ) from exc
+        return self._client
+
+    def _resolve_voice(self, lang_code: str) -> str:
+        """Resolve voice name for language with environment variable overrides."""
+        lang_env = os.getenv(f"GEMINI_TTS_VOICE_{lang_code.upper()}")
+        if lang_env and lang_env.strip():
+            return lang_env.strip()
+        return self.voice_name
+
+    def synthesize(
+        self,
+        text: str,
+        language: str,
+        speaking_rate: Optional[float] = None,
+    ) -> TTSResult:
+        """Synthesize text into speech audio using Gemini API."""
+        clean_text = validate_text(text)
+        lang_code, lang_title = validate_language(language)
+
+        if speaking_rate is not None and speaking_rate <= 0:
+            raise ValueError(f"Speaking rate must be positive, got {speaking_rate}.")
+
+        target_voice = self._resolve_voice(lang_code)
+        bcp47 = LANGUAGE_BCP47_MAP.get(lang_code, "en-US")
+
+        client = self._get_client()
+
+        try:
+            from google.genai import types
+
+            speech_config = types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=target_voice
+                    )
+                ),
+                language_code=bcp47,
+            )
+
+            config = types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=speech_config,
+            )
+
+            response = client.models.generate_content(
+                model=self.model_name,
+                contents=clean_text,
+                config=config,
+            )
+        except Exception as api_err:
+            err_msg = str(api_err)
+            if self.api_key and self.api_key in err_msg:
+                err_msg = err_msg.replace(self.api_key, "[REDACTED_API_KEY]")
+            raise TTSSynthesisError(f"Gemini TTS generation failed: {err_msg}") from api_err
+
+        if not getattr(response, "candidates", None):
+            raise TTSSynthesisError("Gemini TTS response contained no candidates.")
+
+        candidate = response.candidates[0]
+        finish_reason = getattr(candidate, "finish_reason", None)
+        if finish_reason and str(finish_reason).upper() not in ("STOP", "MAX_TOKENS", "NONE"):
+            raise TTSSynthesisError(
+                f"Gemini TTS generation terminated abnormally with reason: {finish_reason}"
+            )
+
+        audio_data = None
+        mime_type = "audio/wav"
+
+        content = getattr(candidate, "content", None)
+        if content and getattr(content, "parts", None):
+            for part in content.parts:
+                inline_data = getattr(part, "inline_data", None)
+                if inline_data and getattr(inline_data, "data", None):
+                    audio_data = inline_data.data
+                    mime_type = getattr(inline_data, "mime_type", "audio/wav") or "audio/wav"
+                    break
+
+        if audio_data is None:
+            raise TTSSynthesisError("Gemini TTS response contained no audio data in content parts.")
+
+        wav_bytes, duration, sample_rate = ensure_wav_audio(
+            audio_data,
+            mime_type=mime_type,
+            default_sample_rate=24000,
+        )
+
+        return TTSResult(
+            audio_bytes=wav_bytes,
+            duration=duration,
+            sample_rate=sample_rate,
+            language=lang_title,
+            language_code=lang_code,
+            model_name=self.model_name,
+            media_type=AUDIO_MEDIA_TYPE,
+        )
+
+    def synthesize_to_file(
+        self,
+        text: str,
+        language: str,
+        output_path: Path | str,
+        speaking_rate: Optional[float] = None,
+    ) -> TTSResult:
+        """Synthesize text and write output WAV bytes safely to disk."""
+        result = self.synthesize(text, language, speaking_rate=speaking_rate)
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(result.audio_bytes)
+        return result
+
+
 _tts_service_instance: Optional[BaseTTSService] = None
 
 
@@ -538,6 +777,10 @@ def create_tts_service(
     device: Optional[str] = None,
     speaking_rates: Optional[Dict[str, float]] = None,
     sentence_pause_seconds: Optional[float] = None,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+    voice_name: Optional[str] = None,
+    timeout_seconds: float = 60.0,
 ) -> BaseTTSService:
     """Factory to create a TTS service instance based on configuration."""
     selected_engine = (engine or os.getenv("TTS_ENGINE", DEFAULT_TTS_ENGINE)).lower().strip()
@@ -548,11 +791,23 @@ def create_tts_service(
             sentence_pause_seconds=sentence_pause_seconds,
         )
 
-    # Default to production MMS-TTS
-    return MMSTTSService(
-        device=device,
-        speaking_rates=speaking_rates,
-        sentence_pause_seconds=sentence_pause_seconds,
+    if selected_engine == "mms":
+        return MMSTTSService(
+            device=device,
+            speaking_rates=speaking_rates,
+            sentence_pause_seconds=sentence_pause_seconds,
+        )
+
+    if selected_engine == "gemini":
+        return GeminiTTSService(
+            api_key=api_key,
+            model_name=model_name,
+            voice_name=voice_name,
+            timeout_seconds=timeout_seconds,
+        )
+
+    raise ValueError(
+        f"Unsupported TTS engine '{selected_engine}'. Supported engines are: 'gemini', 'mms', 'mock'."
     )
 
 
@@ -567,6 +822,8 @@ def get_tts_service() -> BaseTTSService:
 __all__ = [
     "DEFAULT_TTS_ENGINE",
     "DEFAULT_TTS_LANGUAGE",
+    "DEFAULT_GEMINI_TTS_MODEL",
+    "DEFAULT_GEMINI_TTS_VOICE",
     "DEFAULT_SPEAKING_RATES",
     "DEFAULT_SENTENCE_PAUSE_SECONDS",
     "MAX_TTS_TEXT_LENGTH",
@@ -574,19 +831,23 @@ __all__ = [
     "AUDIO_MEDIA_TYPE",
     "SUPPORTED_TTS_LANGUAGES",
     "CANONICAL_LANGUAGE_CODES",
+    "LANGUAGE_BCP47_MAP",
     "MMS_MODEL_MAP",
     "validate_language",
     "validate_text",
     "split_into_sentences",
     "resolve_speaking_rates",
     "resolve_sentence_pause_seconds",
+    "ensure_wav_audio",
     "TTSError",
     "TTSModelLoadError",
     "TTSSynthesisError",
+    "MissingAPIKeyError",
     "TTSResult",
     "BaseTTSService",
     "MMSTTSService",
     "MockTTSService",
+    "GeminiTTSService",
     "create_tts_service",
     "get_tts_service",
 ]

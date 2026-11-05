@@ -1,10 +1,13 @@
 """Comprehensive automated tests for Phase 7B Text-to-Speech (TTS) module."""
 
+import base64
 import io
 import os
 from pathlib import Path
 import struct
 import tempfile
+from unittest.mock import MagicMock, patch
+import wave
 
 from fastapi import status
 from fastapi.testclient import TestClient
@@ -15,20 +18,26 @@ from backend.app.tts_service import (
     AUDIO_MEDIA_TYPE,
     AUDIO_SAMPLE_RATE,
     CANONICAL_LANGUAGE_CODES,
+    DEFAULT_GEMINI_TTS_MODEL,
+    DEFAULT_GEMINI_TTS_VOICE,
     DEFAULT_SENTENCE_PAUSE_SECONDS,
     DEFAULT_SPEAKING_RATES,
     DEFAULT_TTS_ENGINE,
+    LANGUAGE_BCP47_MAP,
     MAX_TTS_TEXT_LENGTH,
     MMS_MODEL_MAP,
     SUPPORTED_TTS_LANGUAGES,
     BaseTTSService,
+    GeminiTTSService,
     MMSTTSService,
+    MissingAPIKeyError,
     MockTTSService,
     TTSError,
     TTSModelLoadError,
     TTSResult,
     TTSSynthesisError,
     create_tts_service,
+    ensure_wav_audio,
     get_tts_service,
     resolve_sentence_pause_seconds,
     resolve_speaking_rates,
@@ -559,5 +568,378 @@ def test_mock_tts_service_invalid_speaking_rate():
 
     with pytest.raises(ValueError, match="Speaking rate must be positive"):
         svc.synthesize("Hello", language="en", speaking_rate=-0.5)
+
+
+# ============================================================================
+# Unit Tests: ensure_wav_audio Helper
+# ============================================================================
+
+
+def test_ensure_wav_audio_valid_wav():
+    """Verify ensure_wav_audio parses already valid RIFF WAV bytes."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(struct.pack("<h", 500) * 24000)
+
+    input_wav = buf.getvalue()
+    wav_bytes, duration, sample_rate = ensure_wav_audio(input_wav)
+
+    assert wav_bytes[:4] == b"RIFF"
+    assert wav_bytes[8:12] == b"WAVE"
+    assert sample_rate == 24000
+    assert duration == 1.0
+
+
+def test_ensure_wav_audio_raw_pcm():
+    """Verify ensure_wav_audio wraps raw PCM byte buffer into valid RIFF WAV."""
+    raw_pcm = struct.pack("<h", 300) * 12000  # 0.5s at 24000 Hz
+    wav_bytes, duration, sample_rate = ensure_wav_audio(raw_pcm, default_sample_rate=24000)
+
+    assert wav_bytes[:4] == b"RIFF"
+    assert wav_bytes[8:12] == b"WAVE"
+    assert sample_rate == 24000
+    assert duration == 0.5
+
+
+def test_ensure_wav_audio_base64_string():
+    """Verify ensure_wav_audio decodes base64 string audio."""
+    raw_pcm = struct.pack("<h", 100) * 6000  # 0.25s at 24000 Hz
+    b64_str = base64.b64encode(raw_pcm).decode("ascii")
+
+    wav_bytes, duration, sample_rate = ensure_wav_audio(b64_str, default_sample_rate=24000)
+    assert wav_bytes[:4] == b"RIFF"
+    assert duration == 0.25
+    assert sample_rate == 24000
+
+
+def test_ensure_wav_audio_rate_from_mime_type():
+    """Verify sample rate is parsed from mime_type string when present."""
+    raw_pcm = struct.pack("<h", 200) * 16000  # 1.0s at 16000 Hz
+    wav_bytes, duration, sample_rate = ensure_wav_audio(
+        raw_pcm, mime_type="audio/pcm;rate=16000", default_sample_rate=24000
+    )
+    assert sample_rate == 16000
+    assert duration == 1.0
+
+
+def test_ensure_wav_audio_empty_data_raises():
+    """Verify empty audio data raises TTSSynthesisError."""
+    with pytest.raises(TTSSynthesisError, match="Received empty audio data"):
+        ensure_wav_audio(b"")
+
+
+def test_ensure_wav_audio_invalid_type_raises():
+    """Verify invalid audio data type raises TTSSynthesisError."""
+    with pytest.raises(TTSSynthesisError, match="Unexpected audio data type"):
+        ensure_wav_audio(12345)  # type: ignore
+
+
+# ============================================================================
+# Unit Tests: Factory & GeminiTTSService Configuration
+# ============================================================================
+
+
+def test_create_tts_service_gemini_default(monkeypatch):
+    """Verify create_tts_service returns GeminiTTSService by default."""
+    monkeypatch.delenv("TTS_ENGINE", raising=False)
+    svc = create_tts_service()
+    assert isinstance(svc, GeminiTTSService)
+    assert svc.model_name == DEFAULT_GEMINI_TTS_MODEL
+    assert svc.voice_name == DEFAULT_GEMINI_TTS_VOICE
+
+
+def test_create_tts_service_gemini_explicit():
+    """Verify create_tts_service returns GeminiTTSService when engine is 'gemini'."""
+    svc = create_tts_service(
+        engine="gemini",
+        model_name="gemini-3.8-flash-lite-tts",
+        voice_name="Aoede",
+    )
+    assert isinstance(svc, GeminiTTSService)
+    assert svc.model_name == "gemini-3.8-flash-lite-tts"
+    assert svc.voice_name == "Aoede"
+
+
+def test_create_tts_service_invalid_engine():
+    """Verify create_tts_service raises ValueError for unsupported engine."""
+    with pytest.raises(ValueError, match="Unsupported TTS engine"):
+        create_tts_service(engine="unsupported_engine")
+
+
+def test_gemini_tts_service_missing_api_key(monkeypatch):
+    """Verify GeminiTTSService raises MissingAPIKeyError when GEMINI_API_KEY is unset."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    svc = GeminiTTSService(api_key=None)
+    with pytest.raises(MissingAPIKeyError, match="Gemini API key is not configured"):
+        svc._get_client()
+
+
+def test_gemini_tts_service_model_and_voice_resolution(monkeypatch):
+    """Verify model and voice name resolution precedence."""
+    # 1. Defaults
+    monkeypatch.delenv("GEMINI_TTS_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_TTS_VOICE", raising=False)
+    svc_def = GeminiTTSService()
+    assert svc_def.model_name == DEFAULT_GEMINI_TTS_MODEL
+    assert svc_def.voice_name == DEFAULT_GEMINI_TTS_VOICE
+
+    # 2. Environment override
+    monkeypatch.setenv("GEMINI_TTS_MODEL", "gemini-3.8-custom")
+    monkeypatch.setenv("GEMINI_TTS_VOICE", "Fenrir")
+    svc_env = GeminiTTSService()
+    assert svc_env.model_name == "gemini-3.8-custom"
+    assert svc_env.voice_name == "Fenrir"
+
+    # 3. Explicit argument
+    svc_arg = GeminiTTSService(model_name="gemini-explicit", voice_name="Kore")
+    assert svc_arg.model_name == "gemini-explicit"
+    assert svc_arg.voice_name == "Kore"
+
+
+def test_gemini_tts_service_voice_language_override(monkeypatch):
+    """Verify per-language voice overrides via environment variables."""
+    monkeypatch.setenv("GEMINI_TTS_VOICE_TA", "Aoede")
+    svc = GeminiTTSService(voice_name="Puck")
+    assert svc._resolve_voice("ta") == "Aoede"
+    assert svc._resolve_voice("en") == "Puck"
+    assert svc._resolve_voice("hi") == "Puck"
+
+
+def test_gemini_tts_service_invalid_speaking_rate():
+    """Verify invalid speaking rate raises ValueError."""
+    svc = GeminiTTSService(api_key="fake-key")
+    with pytest.raises(ValueError, match="Speaking rate must be positive"):
+        svc.synthesize("Hello", language="en", speaking_rate=0.0)
+
+    with pytest.raises(ValueError, match="Speaking rate must be positive"):
+        svc.synthesize("Hello", language="en", speaking_rate=-1.0)
+
+
+# ============================================================================
+# Unit Tests: Mocked GeminiTTSService Synthesis
+# ============================================================================
+
+
+def _create_mock_gemini_response(pcm_samples: int = 24000, sample_rate: int = 24000):
+    """Helper to construct a mock generate_content response with audio inline_data."""
+    raw_pcm = struct.pack("<h", 400) * pcm_samples
+    mock_blob = MagicMock()
+    mock_blob.data = raw_pcm
+    mock_blob.mime_type = f"audio/pcm;rate={sample_rate}"
+
+    mock_part = MagicMock()
+    mock_part.inline_data = mock_blob
+
+    mock_candidate = MagicMock()
+    mock_candidate.finish_reason = "STOP"
+    mock_candidate.content.parts = [mock_part]
+
+    mock_response = MagicMock()
+    mock_response.candidates = [mock_candidate]
+    return mock_response
+
+
+def test_gemini_tts_service_mocked_synthesis_english():
+    """Verify English synthesis invokes Gemini API with correct parameters."""
+    svc = GeminiTTSService(api_key="mock-test-key", voice_name="Puck")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(24000, 24000)
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize("Welcome to the voice assistant.", language="en")
+
+    assert isinstance(result, TTSResult)
+    assert result.language == "English"
+    assert result.language_code == "en"
+    assert result.duration == 1.0
+    assert result.sample_rate == 24000
+    assert result.model_name == DEFAULT_GEMINI_TTS_MODEL
+    assert result.audio_bytes[:4] == b"RIFF"
+
+    # Verify generate_content call arguments
+    mock_client.models.generate_content.assert_called_once()
+    kwargs = mock_client.models.generate_content.call_args.kwargs
+    assert kwargs["model"] == DEFAULT_GEMINI_TTS_MODEL
+    assert kwargs["contents"] == "Welcome to the voice assistant."
+    cfg = kwargs["config"]
+    assert cfg.response_modalities == ["AUDIO"]
+    assert cfg.speech_config.language_code == "en-US"
+    assert cfg.speech_config.voice_config.prebuilt_voice_config.voice_name == "Puck"
+
+
+def test_gemini_tts_service_mocked_synthesis_tamil():
+    """Verify Tamil synthesis preserves Tamil script and sends ta-IN locale."""
+    svc = GeminiTTSService(api_key="mock-test-key", voice_name="Puck")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(24000, 24000)
+
+    tamil_text = "வணக்கம், உங்களுக்கு எப்படி உதவ முடியும்?"
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize(tamil_text, language="ta")
+
+    assert result.language == "Tamil"
+    assert result.language_code == "ta"
+    assert result.audio_bytes[:4] == b"RIFF"
+
+    kwargs = mock_client.models.generate_content.call_args.kwargs
+    assert kwargs["contents"] == tamil_text
+    assert kwargs["config"].speech_config.language_code == "ta-IN"
+
+
+def test_gemini_tts_service_mocked_synthesis_hindi():
+    """Verify Hindi synthesis preserves Hindi script and sends hi-IN locale."""
+    svc = GeminiTTSService(api_key="mock-test-key", voice_name="Puck")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(24000, 24000)
+
+    hindi_text = "नमस्ते, मैं आपकी क्या सहायता कर सकता हूँ?"
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize(hindi_text, language="hi")
+
+    assert result.language == "Hindi"
+    assert result.language_code == "hi"
+    assert result.audio_bytes[:4] == b"RIFF"
+
+    kwargs = mock_client.models.generate_content.call_args.kwargs
+    assert kwargs["contents"] == hindi_text
+    assert kwargs["config"].speech_config.language_code == "hi-IN"
+
+
+def test_gemini_tts_service_mocked_synthesis_to_file():
+    """Verify synthesize_to_file writes synthesized WAV bytes to disk."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(12000, 24000)
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        with patch.object(svc, "_get_client", return_value=mock_client):
+            result = svc.synthesize_to_file("File test", language="en", output_path=tmp_path)
+
+        assert tmp_path.exists()
+        assert tmp_path.stat().st_size == len(result.audio_bytes)
+        assert tmp_path.read_bytes()[:4] == b"RIFF"
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def test_gemini_tts_service_api_failure_handling():
+    """Verify API failure raises TTSSynthesisError."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = RuntimeError("503 Service Unavailable")
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        with pytest.raises(TTSSynthesisError, match="Gemini TTS generation failed"):
+            svc.synthesize("Hello", language="en")
+
+
+def test_gemini_tts_service_api_key_redaction():
+    """Verify sensitive API keys are redacted from exception messages."""
+    secret_key = "AIzaSySecretApiKey123456"
+    svc = GeminiTTSService(api_key=secret_key)
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = RuntimeError(
+        f"Invalid request for key {secret_key}: quota exceeded"
+    )
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        with pytest.raises(TTSSynthesisError) as exc_info:
+            svc.synthesize("Hello", language="en")
+
+        error_message = str(exc_info.value)
+        assert secret_key not in error_message
+        assert "[REDACTED_API_KEY]" in error_message
+
+
+def test_gemini_tts_service_empty_candidates():
+    """Verify empty candidates in response raises TTSSynthesisError."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.candidates = []
+    mock_client.models.generate_content.return_value = mock_resp
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        with pytest.raises(TTSSynthesisError, match="contained no candidates"):
+            svc.synthesize("Hello", language="en")
+
+
+def test_gemini_tts_service_missing_audio_parts():
+    """Verify candidate with no audio data raises TTSSynthesisError."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_cand = MagicMock()
+    mock_cand.finish_reason = "STOP"
+    mock_cand.content.parts = [MagicMock(inline_data=None)]
+    mock_resp = MagicMock(candidates=[mock_cand])
+    mock_client.models.generate_content.return_value = mock_resp
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        with pytest.raises(TTSSynthesisError, match="contained no audio data"):
+            svc.synthesize("Hello", language="en")
+
+
+def test_gemini_tts_service_abnormal_finish_reason():
+    """Verify safety or abnormal finish reason raises TTSSynthesisError."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_cand = MagicMock()
+    mock_cand.finish_reason = "SAFETY"
+    mock_resp = MagicMock(candidates=[mock_cand])
+    mock_client.models.generate_content.return_value = mock_resp
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        with pytest.raises(TTSSynthesisError, match="terminated abnormally with reason: SAFETY"):
+            svc.synthesize("Hello", language="en")
+
+
+# ============================================================================
+# Integration Tests: POST /voice/speak Endpoint with Gemini
+# ============================================================================
+
+
+def test_api_speak_success_gemini_headers():
+    """Verify /voice/speak returns standard headers including X-Audio-Model."""
+    mock_svc = MockTTSService()
+    app.dependency_overrides[get_tts_service] = lambda: mock_svc
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/voice/speak",
+            json={"text": "Integration test for speech headers", "language": "en"},
+        )
+        assert res.status_code == status.HTTP_200_OK
+        assert res.headers.get("x-audio-model") == "mock-tts-en"
+        assert res.headers.get("x-audio-language") == "en"
+        assert "x-audio-duration" in res.headers
+        assert res.headers.get("x-audio-sample-rate") == "16000"
+
+    app.dependency_overrides.clear()
+
+
+def test_api_speak_missing_api_key_returns_500():
+    """Verify MissingAPIKeyError in /voice/speak returns 500 without crashing."""
+    mock_svc = MagicMock()
+    mock_svc.synthesize.side_effect = MissingAPIKeyError(
+        "Gemini API key is not configured. Set the GEMINI_API_KEY environment variable."
+    )
+    app.dependency_overrides[get_tts_service] = lambda: mock_svc
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/voice/speak",
+            json={"text": "Test missing key", "language": "en"},
+        )
+        assert res.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert "TTS configuration error" in res.json()["detail"]
+
+    app.dependency_overrides.clear()
 
 

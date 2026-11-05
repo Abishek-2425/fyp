@@ -60,6 +60,7 @@ try:
         AUDIO_MEDIA_TYPE,
         BaseTTSService,
         MAX_TTS_TEXT_LENGTH,
+        MissingAPIKeyError as TTSMissingAPIKeyError,
         TTSError,
         TTSModelLoadError,
         TTSSynthesisError,
@@ -105,6 +106,7 @@ except ImportError:
         AUDIO_MEDIA_TYPE,
         BaseTTSService,
         MAX_TTS_TEXT_LENGTH,
+        MissingAPIKeyError as TTSMissingAPIKeyError,
         TTSError,
         TTSModelLoadError,
         TTSSynthesisError,
@@ -832,18 +834,30 @@ async def speak_text_endpoint(
     # Perform speech synthesis
     try:
         result = tts_service.synthesize(text=validated_text, language=lang_code)
+    except (TTSMissingAPIKeyError, MissingAPIKeyError) as key_err:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"TTS configuration error: {key_err}",
+        )
     except TTSModelLoadError as load_err:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"TTS model loading failed: {load_err}",
         )
     except TTSSynthesisError as synth_err:
+        err_msg = str(synth_err)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in err_msg:
+            err_msg = err_msg.replace(api_key, "[REDACTED_API_KEY]")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Speech synthesis failed: {synth_err}",
+            detail=f"Speech synthesis failed: {err_msg}",
         )
     except Exception as exc:
         clean_msg = str(exc).split("\n")[0]
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in clean_msg:
+            clean_msg = clean_msg.replace(api_key, "[REDACTED_API_KEY]")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Speech synthesis failed: {clean_msg}",
@@ -857,6 +871,7 @@ async def speak_text_endpoint(
             "X-Audio-Duration": f"{result.duration:.2f}",
             "X-Audio-Sample-Rate": str(result.sample_rate),
             "X-Audio-Language": result.language_code,
+            "X-Audio-Model": result.model_name,
         },
     )
 
