@@ -142,11 +142,23 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# Configure CORS with explicit development origins and configurable production origins
+cors_origins_env = os.getenv("CORS_ORIGINS", "")
+if cors_origins_env.strip():
+    allowed_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
+else:
+    allowed_origins = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+    ]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=[
         "Content-Disposition",
@@ -734,9 +746,18 @@ def ask_question_endpoint(
         )
 
     try:
+        req_lang = (request.language or "english").strip().lower()
+        if req_lang == "auto":
+            try:
+                from backend.app.transcription import detect_script_language
+            except ImportError:
+                from app.transcription import detect_script_language
+            _, detected_title = detect_script_language(request.question)
+            req_lang = detected_title.lower()
+
         result = rag_service.answer_question(
             question=request.question,
-            language=request.language or "english",
+            language=req_lang,
             top_k=request.top_k,
             document_id=request.document_id,
             min_score=request.min_score,

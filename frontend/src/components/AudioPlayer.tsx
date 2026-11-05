@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Download, Pause, Play, RotateCcw, Volume2, VolumeX } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Download, Pause, Play, RotateCcw, Volume2, VolumeX, AlertCircle } from "lucide-react";
 
 interface AudioPlayerProps {
   audioSrc?: string | null;
@@ -23,29 +23,41 @@ export function AudioPlayer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [mediaDuration, setMediaDuration] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1.0);
+  const [audioError, setAudioError] = useState<string | null>(null);
 
+  const duration = mediaDuration || durationSeconds || 0;
   const resolvedSrc = audioSrc || (audioBase64 ? `data:audio/wav;base64,${audioBase64}` : null);
 
   useEffect(() => {
     if (resolvedSrc && audioRef.current && autoPlay) {
       audioRef.current.currentTime = 0;
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {
-        // Autoplay may be blocked by user-interaction policy
-        setIsPlaying(false);
-      });
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => {
+          // Autoplay may be restricted by browser policy until user interacts
+          setIsPlaying(false);
+        });
     }
   }, [resolvedSrc, autoPlay]);
 
   const togglePlay = () => {
     if (!audioRef.current || !resolvedSrc) return;
+    setAudioError(null);
     if (isPlaying) {
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => {
+          setAudioError("Unable to play audio. Browser playback restricted.");
+          setIsPlaying(false);
+        });
     }
   };
 
@@ -56,8 +68,8 @@ export function AudioPlayer({
   };
 
   const handleLoadedMetadata = () => {
-    if (audioRef.current) {
-      setDuration(audioRef.current.duration || 0);
+    if (audioRef.current && audioRef.current.duration) {
+      setMediaDuration(audioRef.current.duration);
     }
   };
 
@@ -97,7 +109,7 @@ export function AudioPlayer({
   };
 
   const formatTime = (sec: number) => {
-    if (isNaN(sec)) return "0:00";
+    if (isNaN(sec) || sec < 0) return "0:00";
     const mins = Math.floor(sec / 60);
     const secs = Math.floor(sec % 60);
     return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
@@ -106,42 +118,51 @@ export function AudioPlayer({
   if (!resolvedSrc) return null;
 
   return (
-    <div className="bg-slate-900 text-slate-100 rounded-xl p-4 shadow-lg border border-slate-800">
+    <div className="bg-slate-900 text-slate-100 rounded-xl p-4 shadow-sm border border-slate-800">
       <audio
         ref={audioRef}
         src={resolvedSrc}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onEnded={() => setIsPlaying(false)}
+        onError={() => setAudioError("Audio playback error. Invalid WAV stream.")}
       />
 
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-          <h4 className="text-sm font-semibold text-slate-200">{title}</h4>
+      {audioError && (
+        <div className="mb-2 text-xs text-red-400 flex items-center gap-1.5">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+          <span>{audioError}</span>
         </div>
+      )}
+
+      {/* Top Header */}
+      <div className="flex items-center justify-between mb-2.5">
         <div className="flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-emerald-400" />
+          <h4 className="text-xs font-semibold text-slate-200 tracking-wide">{title}</h4>
+        </div>
+        <div className="flex items-center gap-1.5">
           <button
             onClick={cyclePlaybackRate}
-            className="px-2 py-0.5 text-xs font-mono rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
-            title="Cycle playback speed"
+            className="px-2 py-0.5 text-[11px] font-mono rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
+            title="Adjust playback speed"
           >
             {playbackRate}x
           </button>
           <a
             href={resolvedSrc}
             download="assistant_speech_response.wav"
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
-            title="Download synthesized audio (WAV)"
+            className="p-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
+            title="Download WAV audio"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5" />
           </a>
         </div>
       </div>
 
-      {/* Progress slider */}
-      <div className="flex items-center gap-3">
-        <span className="text-xs font-mono text-slate-400 w-10">
+      {/* Scrub Bar */}
+      <div className="flex items-center gap-2.5">
+        <span className="text-[11px] font-mono text-slate-400 w-9 text-left">
           {formatTime(currentTime)}
         </span>
         <input
@@ -150,41 +171,41 @@ export function AudioPlayer({
           max={duration || 100}
           value={currentTime}
           onChange={handleSeek}
-          className="flex-1 h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+          className="flex-1 h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
         />
-        <span className="text-xs font-mono text-slate-400 w-10 text-right">
+        <span className="text-[11px] font-mono text-slate-400 w-9 text-right">
           {formatTime(duration)}
         </span>
       </div>
 
       {/* Control Buttons */}
-      <div className="flex items-center justify-between mt-3 pt-2 border-t border-slate-800/80">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-slate-800">
+        <div className="flex items-center gap-1.5">
           <button
             onClick={handleRestart}
-            className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition"
+            className="p-1.5 rounded-md hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
             title="Restart playback"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={togglePlay}
-            className="p-2 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition"
+            className="p-1.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white transition-colors"
             title={isPlaying ? "Pause" : "Play"}
           >
-            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-white" />}
+            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-white ml-0.5" />}
           </button>
           <button
             onClick={toggleMute}
-            className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition"
+            className="p-1.5 rounded-md hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
             title={isMuted ? "Unmute" : "Mute"}
           >
-            {isMuted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4" />}
+            {isMuted ? <VolumeX className="w-3.5 h-3.5 text-red-400" /> : <Volume2 className="w-3.5 h-3.5" />}
           </button>
         </div>
 
-        <span className="text-xs text-slate-500 font-mono">
-          24 kHz • 16-bit PCM Mono
+        <span className="text-[11px] text-slate-400 font-mono">
+          {sampleRate ? `${Math.round(sampleRate / 1000)} kHz` : "24 kHz"} • 16-bit PCM WAV
         </span>
       </div>
     </div>

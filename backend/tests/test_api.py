@@ -309,6 +309,36 @@ def test_delete_document_endpoint_not_found(client: TestClient):
     assert "not found" in response.json()["detail"].lower()
 
 
+def test_cors_preflight_allowed_origin(client: TestClient):
+    headers = {
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Content-Type",
+    }
+    response = client.options("/health", headers=headers)
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert response.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_cors_preflight_disallowed_origin(client: TestClient):
+    headers = {
+        "Origin": "http://unauthorized-attacker.example.com",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Content-Type",
+    }
+    response = client.options("/health", headers=headers)
+    assert response.headers.get("access-control-allow-origin") is None
+
+
+def test_cors_actual_request_allowed_origin(client: TestClient):
+    headers = {"Origin": "http://localhost:3000"}
+    response = client.get("/health", headers=headers)
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert response.headers.get("access-control-allow-credentials") == "true"
+
+
 def test_real_storage_directory_unpolluted():
     real_storage_dir = Path("backend/data/documents")
     files = [f.name for f in real_storage_dir.iterdir() if f.is_file()]

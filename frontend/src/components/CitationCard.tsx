@@ -1,6 +1,7 @@
 "use client";
 
-import { FileText, MapPin, Sparkles } from "lucide-react";
+import React from "react";
+import { FileText, MapPin } from "lucide-react";
 import { SourceCitation } from "../types";
 
 interface CitationCardProps {
@@ -33,57 +34,53 @@ export function CitationCard({
     <div
       id={`source-${sourceIndex}`}
       onClick={onClick}
-      className={`rounded-xl p-4 transition-all duration-300 border ${
+      className={`rounded-lg p-3 transition-all duration-150 border text-left ${
         onClick ? "cursor-pointer" : ""
       } ${
         highlighted
-          ? "bg-blue-50/80 dark:bg-blue-950/40 border-blue-500 shadow-md ring-2 ring-blue-400/50"
-          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 shadow-sm"
+          ? "bg-blue-50/70 border-blue-400 shadow-xs ring-1 ring-blue-400/40"
+          : "bg-white border-slate-200 hover:border-slate-300 shadow-xs"
       }`}
     >
-      <div className="flex items-start justify-between gap-2 mb-2">
-        <div className="flex items-center gap-2">
+      <div className="flex items-start justify-between gap-2 mb-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
           <span
-            className={`inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold rounded-md ${
+            className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold rounded ${
               isVerified
-                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800"
-                : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800"
+                ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                : "bg-amber-50 text-amber-800 border border-amber-200"
             }`}
           >
             Source {sourceIndex}
           </span>
-          <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 font-medium truncate max-w-[180px]">
-            <FileText className="w-3.5 h-3.5 text-slate-400" />
-            {source.filename}
+          <span className="text-xs text-slate-700 font-medium truncate flex items-center gap-1">
+            <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className="truncate">{source.filename}</span>
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 text-xs font-mono">
-          <Sparkles className="w-3 h-3 text-indigo-500" />
-          <span className="font-semibold text-slate-700 dark:text-slate-300">
-            {matchPct}%
-          </span>
+        <div className="flex items-center gap-1 text-[11px] font-mono shrink-0">
+          <span className="font-semibold text-slate-700">{matchPct}%</span>
           <span className="text-slate-400 text-[10px]">match</span>
         </div>
       </div>
 
-      {/* Provenance Location (Pages or Paragraphs) */}
-      {(source.page_numbers || source.paragraph_numbers) && (
-        <div className="flex items-center gap-2 mb-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <MapPin className="w-3 h-3 text-slate-400" />
-          {source.page_numbers && source.page_numbers.length > 0 && (
-            <span>Page(s): {source.page_numbers.join(", ")}</span>
-          )}
-          {source.paragraph_numbers && source.paragraph_numbers.length > 0 && (
-            <span>Paragraph(s): {source.paragraph_numbers.join(", ")}</span>
-          )}
+      {/* Provenance Metadata */}
+      {(source.page_numbers?.length || source.paragraph_numbers?.length) && (
+        <div className="flex items-center gap-2 text-[10px] text-slate-500 mb-1.5">
+          <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+          <span>
+            {source.page_numbers?.length ? `Page ${source.page_numbers.join(", ")}` : ""}
+            {source.page_numbers?.length && source.paragraph_numbers?.length ? " • " : ""}
+            {source.paragraph_numbers?.length ? `Para ${source.paragraph_numbers.join(", ")}` : ""}
+          </span>
         </div>
       )}
 
       {/* Snippet text */}
-      <blockquote className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/60 p-2.5 rounded-lg border border-slate-100 dark:border-slate-800/80 italic line-clamp-3 leading-relaxed">
+      <p className="text-[11px] text-slate-600 line-clamp-3 leading-relaxed italic bg-slate-50/70 p-2 rounded border border-slate-100">
         &ldquo;{source.snippet}&rdquo;
-      </blockquote>
+      </p>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -11,7 +11,6 @@ import {
   Loader2,
   RefreshCw,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import {
@@ -36,7 +35,7 @@ export function DocumentManagerModal({
 }: DocumentManagerModalProps) {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [indexStatus, setIndexStatus] = useState<IndexStatusResponse | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{
@@ -65,9 +64,29 @@ export function DocumentManagerModal({
   };
 
   useEffect(() => {
-    if (isOpen) {
-      fetchData();
-    }
+    if (!isOpen) return;
+    let isSubscribed = true;
+
+    Promise.all([
+      listDocuments(),
+      getIndexStatus().catch(() => null),
+    ])
+      .then(([docsRes, statusRes]) => {
+        if (!isSubscribed) return;
+        setDocuments(docsRes.documents || []);
+        if (statusRes) setIndexStatus(statusRes);
+        setIsLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!isSubscribed) return;
+        const msg = err instanceof Error ? err.message : "Failed to load documents";
+        setStatusMessage({ type: "error", text: msg });
+        setIsLoading(false);
+      });
+
+    return () => {
+      isSubscribed = false;
+    };
   }, [isOpen]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -155,93 +174,93 @@ export function DocumentManagerModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col shadow-xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50">
-          <div className="flex items-center gap-3">
-            <div className="p-2 rounded-xl bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
-              <Database className="w-5 h-5" />
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-50/50">
+          <div className="flex items-center gap-2.5">
+            <div className="p-1.5 rounded-lg bg-slate-900 text-white">
+              <Database className="w-4 h-4 text-blue-400" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                Knowledge Base & Document Management
+              <h2 className="text-sm font-semibold text-slate-900">
+                Knowledge Base & Document Index
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Manage PDF and DOCX files indexed into the FAISS vector store
+              <p className="text-[11px] text-slate-500">
+                PDF and DOCX documents indexed into the local FAISS vector store
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-2 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition"
+            className="p-1.5 rounded-md hover:bg-slate-200 text-slate-400 hover:text-slate-600 transition-colors"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Status stats widget */}
-        <div className="px-6 py-3 bg-slate-100/70 dark:bg-slate-950/30 border-b border-slate-200 dark:border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        {/* Telemetry Stats Bar */}
+        <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
           <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-indigo-500" />
+            <Layers className="w-3.5 h-3.5 text-blue-600" />
             <div>
-              <span className="text-slate-400 block text-[10px]">Indexed Chunks</span>
-              <span className="font-bold text-slate-800 dark:text-slate-200 font-mono">
+              <span className="text-slate-400 block text-[9px] uppercase font-bold tracking-wider">Total Chunks</span>
+              <span className="font-semibold text-slate-800 font-mono text-xs">
                 {indexStatus?.total_chunks ?? "—"}
               </span>
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <FileText className="w-4 h-4 text-emerald-500" />
+            <FileText className="w-3.5 h-3.5 text-emerald-600" />
             <div>
-              <span className="text-slate-400 block text-[10px]">Indexed Documents</span>
-              <span className="font-bold text-slate-800 dark:text-slate-200 font-mono">
+              <span className="text-slate-400 block text-[9px] uppercase font-bold tracking-wider">Total Documents</span>
+              <span className="font-semibold text-slate-800 font-mono text-xs">
                 {indexStatus?.total_documents ?? "—"}
               </span>
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Database className="w-4 h-4 text-amber-500" />
+            <Database className="w-3.5 h-3.5 text-slate-600" />
             <div>
-              <span className="text-slate-400 block text-[10px]">Vector Dimension</span>
-              <span className="font-bold text-slate-800 dark:text-slate-200 font-mono">
+              <span className="text-slate-400 block text-[9px] uppercase font-bold tracking-wider">Vector Dimension</span>
+              <span className="font-semibold text-slate-800 font-mono text-xs">
                 {indexStatus?.embedding_dimension ?? 384}
               </span>
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-blue-500" />
+            <CheckCircle2 className="w-3.5 h-3.5 text-purple-600" />
             <div>
-              <span className="text-slate-400 block text-[10px]">Embedding Model</span>
-              <span className="font-medium text-slate-800 dark:text-slate-200 truncate max-w-[130px] block" title={indexStatus?.model_name}>
+              <span className="text-slate-400 block text-[9px] uppercase font-bold tracking-wider">Embedding Model</span>
+              <span className="font-medium text-slate-800 text-[11px] truncate max-w-[130px] block" title={indexStatus?.model_name}>
                 MiniLM-L12-v2
               </span>
             </div>
           </div>
         </div>
 
-        {/* Content Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        {/* Modal Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {/* Status Message */}
           {statusMessage && (
             <div
-              className={`p-3 rounded-xl flex items-center gap-2.5 text-xs font-medium border ${
+              className={`p-3 rounded-lg flex items-center gap-2 text-xs font-medium border ${
                 statusMessage.type === "success"
-                  ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800"
-                  : "bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300 border-red-300 dark:border-red-800"
+                  ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                  : "bg-red-50 text-red-800 border-red-200"
               }`}
             >
               {statusMessage.type === "success" ? (
-                <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
               ) : (
-                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
               )}
               <span>{statusMessage.text}</span>
             </div>
           )}
 
           {/* Upload Dropzone */}
-          <div className="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500 dark:hover:border-blue-400 rounded-2xl p-6 text-center transition bg-slate-50/50 dark:bg-slate-950/40">
+          <div className="border border-dashed border-slate-300 hover:border-slate-400 rounded-xl p-5 text-center transition-colors bg-slate-50/50">
             <input
               ref={fileInputRef}
               type="file"
@@ -253,100 +272,100 @@ export function DocumentManagerModal({
             />
             <label
               htmlFor="doc-upload-input"
-              className="cursor-pointer flex flex-col items-center justify-center gap-2"
+              className="cursor-pointer flex flex-col items-center justify-center gap-1.5"
             >
-              <div className="p-3 rounded-full bg-blue-100 dark:bg-blue-950/80 text-blue-600 dark:text-blue-400 mb-1">
+              <div className="p-2 rounded-lg bg-slate-100 text-slate-700">
                 {uploadingFile ? (
-                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
                 ) : (
-                  <FileUp className="w-6 h-6" />
+                  <FileUp className="w-5 h-5 text-slate-600" />
                 )}
               </div>
-              <span className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                {uploadingFile ? "Processing and Indexing..." : "Upload New Document"}
+              <span className="text-xs font-semibold text-slate-800">
+                {uploadingFile ? "Processing & Indexing Document..." : "Upload PDF or Word Document"}
               </span>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Supported formats: PDF (`.pdf`) or Word (`.docx`) up to 10 MB
+              <p className="text-[11px] text-slate-400">
+                Supported formats: PDF (`.pdf`) or Word (`.docx`) up to 25 MB
               </p>
             </label>
           </div>
 
-          {/* Documents Table */}
+          {/* Document Inventory Table */}
           <div>
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <FileText className="w-4 h-4 text-blue-500" />
-                Documents ({documents.length})
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5 uppercase tracking-wider">
+                <FileText className="w-3.5 h-3.5 text-slate-500" />
+                <span>Indexed Documents ({documents.length})</span>
               </h3>
               <button
                 onClick={fetchData}
                 disabled={isLoading}
-                className="flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 transition"
+                className="flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 transition-colors"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
-                Refresh
+                <RefreshCw className={`w-3 h-3 ${isLoading ? "animate-spin" : ""}`} />
+                <span>Refresh</span>
               </button>
             </div>
 
             {documents.length === 0 ? (
-              <div className="text-center py-8 text-xs text-slate-400">
+              <div className="text-center py-6 text-xs text-slate-400 border border-slate-200 rounded-lg">
                 No documents found. Upload a PDF or DOCX file to populate the knowledge base.
               </div>
             ) : (
-              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-sm">
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-100 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                     <tr>
-                      <th className="py-2.5 px-4 font-semibold">Filename</th>
-                      <th className="py-2.5 px-4 font-semibold">Size</th>
-                      <th className="py-2.5 px-4 font-semibold">Status</th>
-                      <th className="py-2.5 px-4 font-semibold">Chunks</th>
-                      <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
+                      <th className="py-2 px-3 font-semibold">Document</th>
+                      <th className="py-2 px-3 font-semibold">Size</th>
+                      <th className="py-2 px-3 font-semibold">Status</th>
+                      <th className="py-2 px-3 font-semibold">Chunks</th>
+                      <th className="py-2 px-3 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 bg-white dark:bg-slate-900">
+                  <tbody className="divide-y divide-slate-100 bg-white">
                     {documents.map((doc) => {
                       const isIndexed = doc.indexed || (indexStatus?.document_ids || []).includes(doc.document_id);
                       const isOperating = actionInProgress === doc.document_id;
 
                       return (
-                        <tr key={doc.document_id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition">
-                          <td className="py-2.5 px-4">
+                        <tr key={doc.document_id} className="hover:bg-slate-50/70 transition-colors">
+                          <td className="py-2 px-3">
                             <div className="flex items-center gap-2">
-                              <span className="p-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 uppercase font-mono text-[10px]">
+                              <span className="p-1 rounded bg-slate-100 text-slate-700 uppercase font-mono text-[9px] font-bold">
                                 {doc.extension.replace(".", "")}
                               </span>
-                              <span className="font-medium text-slate-800 dark:text-slate-200 truncate max-w-[220px]" title={doc.filename}>
+                              <span className="font-medium text-slate-800 truncate max-w-[220px]" title={doc.filename}>
                                 {doc.filename}
                               </span>
                             </div>
                           </td>
-                          <td className="py-2.5 px-4 text-slate-500 font-mono">
+                          <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">
                             {formatFileSize(doc.file_size)}
                           </td>
-                          <td className="py-2.5 px-4">
+                          <td className="py-2 px-3">
                             {isIndexed ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                                 Indexed
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                                 Staged
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-300">
+                          <td className="py-2 px-3 font-mono text-slate-600 text-[11px]">
                             {doc.chunks_indexed || doc.chunk_summary?.total_chunks || 1}
                           </td>
-                          <td className="py-2.5 px-4 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
+                          <td className="py-2 px-3 text-right">
+                            <div className="flex items-center justify-end gap-1">
                               {!isIndexed && (
                                 <button
                                   onClick={() => handleReindex(doc.document_id, doc.filename)}
                                   disabled={isOperating}
-                                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 hover:bg-blue-100 transition"
+                                  className="px-2 py-1 rounded text-[11px] font-medium bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors"
                                   title="Index into vector store"
                                 >
                                   {isOperating ? <Loader2 className="w-3 h-3 animate-spin" /> : "Index"}
@@ -355,7 +374,7 @@ export function DocumentManagerModal({
                               <button
                                 onClick={() => handleDelete(doc.document_id, doc.filename)}
                                 disabled={isOperating}
-                                className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition"
+                                className="p-1 text-slate-400 hover:text-red-600 rounded transition-colors"
                                 title="Delete document and remove from FAISS"
                               >
                                 {isOperating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
@@ -373,10 +392,10 @@ export function DocumentManagerModal({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex justify-end">
+        <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end">
           <button
             onClick={onClose}
-            className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 transition"
+            className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white transition-colors"
           >
             Close
           </button>
@@ -385,4 +404,3 @@ export function DocumentManagerModal({
     </div>
   );
 }
-
