@@ -88,12 +88,16 @@ if ($FrontendConn) {
     }
 }
 
+# Detect Primary Local Network IP (Wi-Fi or Ethernet)
+$LocalIp = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch "Loopback|vEthernet|WSL" -and $_.IPAddress -notmatch "^169\.254\." } | Select-Object -First 1 -ExpandProperty IPAddress)
+if (-not $LocalIp) { $LocalIp = "127.0.0.1" }
+
 # 3. Launch Backend (if not already running)
 Write-Host ""
-Write-Host "[3/6] Starting FastAPI Backend Service..." -ForegroundColor Cyan
+Write-Host "[3/6] Starting FastAPI Backend Service (Bound to 0.0.0.0:8000)..." -ForegroundColor Cyan
 if (-not $BackendRunning) {
-    $BackendScript = "cd '$ProjectRoot'; .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload"
-    Start-Process powershell.exe -ArgumentList "-NoExit", "-Command", "`$Host.UI.RawUI.WindowTitle = 'Backend: FastAPI (:8000)'; $BackendScript" -WindowStyle Normal
+    $BackendScript = "cd '$ProjectRoot'; .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload"
+    Start-Process powershell.exe -ArgumentList "-NoExit", "-Command", "`$Host.UI.RawUI.WindowTitle = 'Backend: FastAPI (0.0.0.0:8000)'; $BackendScript" -WindowStyle Normal
     Write-Host "  [*] Spawned Backend terminal window." -ForegroundColor Yellow
 } else {
     Write-Host "  [*] Reusing running Backend instance." -ForegroundColor Green
@@ -101,11 +105,11 @@ if (-not $BackendRunning) {
 
 # 4. Launch Frontend (if not already running)
 Write-Host ""
-Write-Host "[4/6] Starting Next.js Frontend Dashboard..." -ForegroundColor Cyan
+Write-Host "[4/6] Starting Next.js Frontend Dashboard (Bound to 0.0.0.0:3000)..." -ForegroundColor Cyan
 if (-not $FrontendRunning) {
     $FrontendDir = Join-Path $ProjectRoot "frontend"
-    $FrontendScript = "cd '$FrontendDir'; npm run dev"
-    Start-Process powershell.exe -ArgumentList "-NoExit", "-Command", "`$Host.UI.RawUI.WindowTitle = 'Frontend: Next.js (:3000)'; $FrontendScript" -WindowStyle Normal
+    $FrontendScript = "cd '$FrontendDir'; npm run dev -- -H 0.0.0.0"
+    Start-Process powershell.exe -ArgumentList "-NoExit", "-Command", "`$Host.UI.RawUI.WindowTitle = 'Frontend: Next.js (0.0.0.0:3000)'; $FrontendScript" -WindowStyle Normal
     Write-Host "  [*] Spawned Frontend terminal window." -ForegroundColor Yellow
 } else {
     Write-Host "  [*] Reusing running Frontend instance." -ForegroundColor Green
@@ -146,7 +150,7 @@ for ($i = 1; $i -le $MaxRetries; $i++) {
 
 # 6. Summary and Launch Browser
 Write-Host ""
-Write-Host "[6/6] Launching Jury Demonstration Browser Interface..." -ForegroundColor Cyan
+Write-Host "[6/6] Launching Demonstration Browser Interface..." -ForegroundColor Cyan
 Start-Process "http://localhost:3000"
 
 Write-Host ""
@@ -154,11 +158,12 @@ Write-Host "====================================================================
 Write-Host "   ALL APPLICATION SERVICES ACTIVE AND READY                          " -ForegroundColor White
 Write-Host "======================================================================" -ForegroundColor Green
 Write-Host ""
-Write-Host "   Frontend Dashboard : http://localhost:3000" -ForegroundColor Cyan
-Write-Host "   FastAPI Backend    : http://127.0.0.1:8000" -ForegroundColor Cyan
-Write-Host "   Interactive Docs   : http://127.0.0.1:8000/docs" -ForegroundColor Cyan
-Write-Host "   Health Status      : http://127.0.0.1:8000/health" -ForegroundColor Cyan
-Write-Host "   Index Telemetry    : http://127.0.0.1:8000/index/status" -ForegroundColor Cyan
+Write-Host "   Local Access Link   : http://localhost:3000" -ForegroundColor Cyan
+Write-Host "   Network Access Link : http://${LocalIp}:3000  <-- (Use on another system on same Wi-Fi)" -ForegroundColor Yellow
+Write-Host ""
+Write-Host "   FastAPI Local API   : http://127.0.0.1:8000" -ForegroundColor Gray
+Write-Host "   FastAPI Network API : http://${LocalIp}:8000" -ForegroundColor Gray
+Write-Host "   Interactive Docs    : http://${LocalIp}:8000/docs" -ForegroundColor Gray
 Write-Host ""
 Write-Host "   To STOP all services cleanly, run:" -ForegroundColor Yellow
 Write-Host "   .\stop_local.ps1" -ForegroundColor White

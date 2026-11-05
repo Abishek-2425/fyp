@@ -7,8 +7,17 @@ import {
   VoiceAssistantResponse,
 } from "../types";
 
-export let API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export function getApiBaseUrl(): string {
+  if (process.env.NEXT_PUBLIC_API_URL) {
+    return process.env.NEXT_PUBLIC_API_URL;
+  }
+  if (typeof window !== "undefined" && window.location.hostname) {
+    return `${window.location.protocol}//${window.location.hostname}:8000`;
+  }
+  return "http://localhost:8000";
+}
+
+export let API_BASE_URL = getApiBaseUrl();
 
 export class ApiError extends Error {
   status: number;
@@ -42,6 +51,9 @@ async function handleResponse<T>(res: Response): Promise<T> {
  * Check backend health with a fast 4s timeout and automatic localhost / 127.0.0.1 fallback
  */
 export async function checkBackendHealth(): Promise<{ status: string; url: string }> {
+  if (typeof window !== "undefined" && window.location.hostname && !process.env.NEXT_PUBLIC_API_URL) {
+    API_BASE_URL = `${window.location.protocol}//${window.location.hostname}:8000`;
+  }
   // First attempt with configured API_BASE_URL
   try {
     const res = await fetch(`${API_BASE_URL}/health`, {
