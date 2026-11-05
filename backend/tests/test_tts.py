@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from typing import Any
 from unittest.mock import MagicMock, patch
 import wave
 
@@ -723,7 +724,11 @@ def test_gemini_tts_service_invalid_speaking_rate():
 # ============================================================================
 
 
-def _create_mock_gemini_response(pcm_samples: int = 24000, sample_rate: int = 24000):
+def _create_mock_gemini_response(
+    pcm_samples: int = 24000,
+    sample_rate: int = 24000,
+    finish_reason: Any = "STOP",
+):
     """Helper to construct a mock generate_content response with audio inline_data."""
     raw_pcm = struct.pack("<h", 400) * pcm_samples
     mock_blob = MagicMock()
@@ -734,7 +739,7 @@ def _create_mock_gemini_response(pcm_samples: int = 24000, sample_rate: int = 24
     mock_part.inline_data = mock_blob
 
     mock_candidate = MagicMock()
-    mock_candidate.finish_reason = "STOP"
+    mock_candidate.finish_reason = finish_reason
     mock_candidate.content.parts = [mock_part]
 
     mock_response = MagicMock()
@@ -886,18 +891,92 @@ def test_gemini_tts_service_missing_audio_parts():
             svc.synthesize("Hello", language="en")
 
 
-def test_gemini_tts_service_abnormal_finish_reason():
-    """Verify safety or abnormal finish reason raises TTSSynthesisError."""
+def test_gemini_tts_service_finish_reason_enum_stop():
+    """Verify FinishReason.STOP enum is accepted and succeeds."""
+    from google.genai import types
+
     svc = GeminiTTSService(api_key="mock-test-key")
     mock_client = MagicMock()
-    mock_cand = MagicMock()
-    mock_cand.finish_reason = "SAFETY"
-    mock_resp = MagicMock(candidates=[mock_cand])
-    mock_client.models.generate_content.return_value = mock_resp
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+        finish_reason=types.FinishReason.STOP
+    )
 
     with patch.object(svc, "_get_client", return_value=mock_client):
-        with pytest.raises(TTSSynthesisError, match="terminated abnormally with reason: SAFETY"):
-            svc.synthesize("Hello", language="en")
+        result = svc.synthesize("Enum stop test", language="en")
+    assert result.audio_bytes[:4] == b"RIFF"
+
+
+def test_gemini_tts_service_finish_reason_string_stop():
+    """Verify string 'STOP' is accepted and succeeds."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+        finish_reason="STOP"
+    )
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize("String stop test", language="en")
+    assert result.audio_bytes[:4] == b"RIFF"
+
+
+def test_gemini_tts_service_finish_reason_max_tokens():
+    """Verify FinishReason.MAX_TOKENS enum is accepted and succeeds."""
+    from google.genai import types
+
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+        finish_reason=types.FinishReason.MAX_TOKENS
+    )
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize("Max tokens test", language="en")
+    assert result.audio_bytes[:4] == b"RIFF"
+
+
+def test_gemini_tts_service_finish_reason_missing():
+    """Verify missing finish_reason (None) is accepted and succeeds."""
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+        finish_reason=None
+    )
+
+    with patch.object(svc, "_get_client", return_value=mock_client):
+        result = svc.synthesize("None finish reason test", language="en")
+    assert result.audio_bytes[:4] == b"RIFF"
+
+
+def test_gemini_tts_service_abnormal_finish_reason_safety():
+    """Verify FinishReason.SAFETY and string 'SAFETY' raise TTSSynthesisError."""
+    from google.genai import types
+
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+
+    for safety_val in [types.FinishReason.SAFETY, "SAFETY"]:
+        mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+            finish_reason=safety_val
+        )
+        with patch.object(svc, "_get_client", return_value=mock_client):
+            with pytest.raises(TTSSynthesisError, match="terminated abnormally with reason:"):
+                svc.synthesize("Hello", language="en")
+
+
+def test_gemini_tts_service_unrelated_finish_reason_rejected():
+    """Verify unrelated enum values and unknown strings are rejected."""
+    from google.genai import types
+
+    svc = GeminiTTSService(api_key="mock-test-key")
+    mock_client = MagicMock()
+
+    for invalid_val in [types.FinishReason.RECITATION, types.FinishReason.OTHER, "UNKNOWN_FINISH"]:
+        mock_client.models.generate_content.return_value = _create_mock_gemini_response(
+            finish_reason=invalid_val
+        )
+        with patch.object(svc, "_get_client", return_value=mock_client):
+            with pytest.raises(TTSSynthesisError, match="terminated abnormally with reason:"):
+                svc.synthesize("Hello", language="en")
 
 
 # ============================================================================

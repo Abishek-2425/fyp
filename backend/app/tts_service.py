@@ -718,7 +718,13 @@ class GeminiTTSService:
 
         candidate = response.candidates[0]
         finish_reason = getattr(candidate, "finish_reason", None)
-        if finish_reason and str(finish_reason).upper() not in ("STOP", "MAX_TOKENS", "NONE"):
+        reason_name = (
+            getattr(finish_reason, "name", None)
+            or getattr(finish_reason, "value", None)
+            or str(finish_reason)
+        ).upper() if finish_reason is not None else None
+
+        if finish_reason and reason_name not in ("STOP", "MAX_TOKENS", "NONE"):
             raise TTSSynthesisError(
                 f"Gemini TTS generation terminated abnormally with reason: {finish_reason}"
             )

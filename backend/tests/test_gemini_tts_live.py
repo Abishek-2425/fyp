@@ -10,6 +10,8 @@ or:
 import os
 from pathlib import Path
 import sys
+import time
+import wave
 import pytest
 
 from backend.app.tts_service import (
@@ -50,13 +52,20 @@ def test_live_gemini_tts_english():
     assert result.language == "English"
     assert result.language_code == "en"
     assert result.duration > 0.0
-    assert result.sample_rate > 0
+    assert result.sample_rate == 24000
     assert result.media_type == "audio/wav"
     assert len(result.audio_bytes) > 44
     assert result.audio_bytes[:4] == b"RIFF"
     assert result.audio_bytes[8:12] == b"WAVE"
     assert out_file.exists()
     assert out_file.stat().st_size == len(result.audio_bytes)
+
+    # Verify standard audio decoder can read the generated WAV file
+    with wave.open(str(out_file), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() > 0
 
 
 @pytest.mark.live
@@ -70,6 +79,9 @@ def test_live_gemini_tts_english():
 )
 def test_live_gemini_tts_tamil():
     """Verify live speech generation of Tamil text in native Tamil script."""
+    # Space requests by ~25s to respect Gemini API Free Tier 3 RPM quota
+    time.sleep(25)
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUTPUT_DIR / "live_gemini_tamil.wav"
 
@@ -81,13 +93,20 @@ def test_live_gemini_tts_tamil():
     assert result.language == "Tamil"
     assert result.language_code == "ta"
     assert result.duration > 0.0
-    assert result.sample_rate > 0
+    assert result.sample_rate == 24000
     assert result.media_type == "audio/wav"
     assert len(result.audio_bytes) > 44
     assert result.audio_bytes[:4] == b"RIFF"
     assert result.audio_bytes[8:12] == b"WAVE"
     assert out_file.exists()
     assert out_file.stat().st_size == len(result.audio_bytes)
+
+    # Verify standard audio decoder can read the generated WAV file
+    with wave.open(str(out_file), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() > 0
 
 
 @pytest.mark.live
@@ -101,6 +120,9 @@ def test_live_gemini_tts_tamil():
 )
 def test_live_gemini_tts_hindi():
     """Verify live speech generation of Hindi text in native Devanagari script."""
+    # Space requests by ~25s to respect Gemini API Free Tier 3 RPM quota
+    time.sleep(25)
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUTPUT_DIR / "live_gemini_hindi.wav"
 
@@ -112,11 +134,18 @@ def test_live_gemini_tts_hindi():
     assert result.language == "Hindi"
     assert result.language_code == "hi"
     assert result.duration > 0.0
-    assert result.sample_rate > 0
+    assert result.sample_rate == 24000
     assert result.media_type == "audio/wav"
     assert len(result.audio_bytes) > 44
     assert result.audio_bytes[:4] == b"RIFF"
     assert result.audio_bytes[8:12] == b"WAVE"
     assert out_file.exists()
     assert out_file.stat().st_size == len(result.audio_bytes)
+
+    # Verify standard audio decoder can read the generated WAV file
+    with wave.open(str(out_file), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() > 0
 
