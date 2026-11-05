@@ -22,6 +22,7 @@ except ImportError:
     pass
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 try:
@@ -139,6 +140,26 @@ app = FastAPI(
     title="Multilingual Voice Assistant API",
     description="Backend API for a multilingual retrieval-augmented voice assistant.",
     version="0.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Audio-Duration",
+        "X-Audio-Sample-Rate",
+        "X-Audio-Language",
+        "X-Audio-Model",
+        "X-Transcription-Text",
+        "X-Transcription-Language",
+        "X-RAG-Language",
+        "X-RAG-Insufficient-Evidence",
+        "X-RAG-Verified-Citations",
+    ],
 )
 
 
@@ -497,6 +518,57 @@ async def upload_document(
         "text": extraction_result["text"],
         "character_count": extraction_result["character_count"],
         "chunk_summary": chunk_summary.model_dump(),
+    }
+
+
+@app.get(
+    "/documents",
+    status_code=status.HTTP_200_OK,
+    summary="List all registered documents and their indexing status",
+)
+def list_documents_endpoint(
+    storage_dir: Path = Depends(get_document_storage_dir),
+):
+    """Return all registered documents in the manifest with their indexing status."""
+    registry = get_document_registry(storage_dir)
+    return {"documents": registry.list_documents()}
+
+
+@app.delete(
+    "/documents/{document_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Delete a document from storage, manifest, and FAISS vector index",
+)
+def delete_document_endpoint(
+    document_id: str,
+    storage_dir: Path = Depends(get_document_storage_dir),
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
+):
+    """Remove a document from registry, storage directory, and FAISS vector store."""
+    clean_id = document_id.strip()
+    registry = get_document_registry(storage_dir)
+    doc = registry.get_document(clean_id)
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{clean_id}' was not found.",
+        )
+
+    # 1. Remove vector chunks from FAISS index
+    retrieval_service.vector_store.remove_document(clean_id)
+
+    # 2. Remove physical document file if present
+    stored_name = doc.get("stored_filename")
+    if stored_name:
+        target = storage_dir / stored_name
+        _safe_remove_file(target)
+
+    # 3. Delete record from registry manifest
+    registry.delete_document(clean_id)
+
+    return {
+        "message": f"Document '{clean_id}' was successfully deleted.",
+        "document_id": clean_id,
     }
 
 

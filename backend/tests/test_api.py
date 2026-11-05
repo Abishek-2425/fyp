@@ -295,6 +295,20 @@ def test_chunk_endpoint_empty_payload(client: TestClient):
     assert "Either non-empty 'text' or 'sections' must be provided" in response.json()["detail"]
 
 
+def test_list_documents_endpoint(client: TestClient):
+    response = client.get("/documents")
+    assert response.status_code == 200
+    data = response.json()
+    assert "documents" in data
+    assert isinstance(data["documents"], list)
+
+
+def test_delete_document_endpoint_not_found(client: TestClient):
+    response = client.delete("/documents/nonexistent_doc_id_99999")
+    assert response.status_code == 404
+    assert "not found" in response.json()["detail"].lower()
+
+
 def test_real_storage_directory_unpolluted():
     real_storage_dir = Path("backend/data/documents")
     files = [f.name for f in real_storage_dir.iterdir() if f.is_file()]

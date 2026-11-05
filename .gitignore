@@ -143,3 +143,13 @@ backend/data/index/*
 # Test and tooling caches
 .pytest_cache/
 .mypy_cache/
+
+# ==============================
+# Frontend (Next.js & Node)
+# ==============================
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/.env*.local
+frontend/*.tsbuildinfo
