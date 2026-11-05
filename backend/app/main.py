@@ -650,7 +650,7 @@ def ask_question_endpoint(
     "/voice/transcribe",
     response_model=TranscriptionResponse,
     status_code=status.HTTP_200_OK,
-    summary="Transcribe uploaded speech audio using Whisper",
+    summary="Transcribe uploaded speech audio using Google Gemini STT",
 )
 async def transcribe_audio_endpoint(
     file: UploadFile = File(...),
@@ -659,7 +659,7 @@ async def transcribe_audio_endpoint(
     temperature: Optional[float] = Form(0.0),
     transcription_service: BaseTranscriptionService = Depends(get_transcription_service),
 ):
-    """Securely transcribe uploaded speech audio (WAV, MP3, M4A, OGG, FLAC, WEBM) supporting Tamil, English, and Hindi."""
+    """Securely transcribe uploaded speech audio (WAV, MP3, M4A, OGG, FLAC, WEBM) supporting Tamil, English, and Hindi using Google Gemini."""
     if not file.filename or not file.filename.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -713,7 +713,7 @@ async def transcribe_audio_endpoint(
             detail=f"Invalid audio content: The file does not match the expected {extension.upper()} format.",
         )
 
-    temp_dir = Path(tempfile.gettempdir()) / "whisper_uploads"
+    temp_dir = Path(tempfile.gettempdir()) / "transcribe_uploads"
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_file_path = temp_dir / f"transcribe_{uuid.uuid4().hex}{extension}"
 
@@ -729,14 +729,22 @@ async def transcribe_audio_endpoint(
         )
         return result
     except TranscriptionError as terr:
+        err_msg = str(terr)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in err_msg:
+            err_msg = err_msg.replace(api_key, "[REDACTED_API_KEY]")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(terr),
+            detail=err_msg,
         )
     except Exception as exc:
+        err_msg = str(exc)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key and api_key in err_msg:
+            err_msg = err_msg.replace(api_key, "[REDACTED_API_KEY]")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Audio transcription failed: {exc}",
+            detail=f"Audio transcription failed: {err_msg}",
         )
     finally:
         if temp_file_path.exists():

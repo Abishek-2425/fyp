@@ -1,4 +1,4 @@
-"""Comprehensive test suite for Phase 7A: Whisper Speech-to-Text Integration."""
+"""Comprehensive test suite for Speech-to-Text Integration powered by Google Gemini API."""
 
 import io
 import math
@@ -6,19 +6,25 @@ from pathlib import Path
 import struct
 import tempfile
 import threading
+from unittest.mock import MagicMock
 import wave
 from fastapi.testclient import TestClient
 import pytest
 
 from backend.app.main import app
 from backend.app.transcription import (
+    DEFAULT_GEMINI_STT_MODEL,
     DEFAULT_WHISPER_MODEL,
     MAX_AUDIO_SIZE_BYTES,
     SUPPORTED_AUDIO_EXTENSIONS,
     BaseTranscriptionService,
+    GeminiTranscriptionService,
+    MissingAPIKeyError,
     MockTranscriptionService,
     TranscriptionError,
     WhisperTranscriptionService,
+    detect_script_language,
+    get_audio_duration,
     get_transcription_service,
     validate_audio_signature,
     validate_language,
@@ -98,7 +104,7 @@ def test_validate_audio_signature_unsupported():
 
 
 # ============================================================================
-# Unit Tests: Language Parameter Validation
+# Unit Tests: Language Parameter Validation & Detection
 # ============================================================================
 
 
@@ -131,8 +137,26 @@ def test_validate_language_unsupported():
         validate_language("japanese")
 
 
+def test_detect_script_language():
+    assert detect_script_language("Hello, how are you?") == ("en", "English")
+    assert detect_script_language("வணக்கம்") == ("ta", "Tamil")
+    assert detect_script_language("नमस्ते") == ("hi", "Hindi")
+    assert detect_script_language("") == ("en", "English")
+    assert detect_script_language("   ") == ("en", "English")
+
+
+def test_get_audio_duration_wav(tmp_path: Path):
+    audio_file = tmp_path / "duration_test.wav"
+    audio_file.write_bytes(make_synthetic_wav(1.25))
+    dur = get_audio_duration(audio_file)
+    assert pytest.approx(dur, rel=1e-2) == 1.25
+
+    # Nonexistent file returns 0.0 safely
+    assert get_audio_duration(tmp_path / "nonexistent.wav") == 0.0
+
+
 # ============================================================================
-# Unit Tests: Mock & Whisper Service Logic
+# Unit Tests: Mock & Gemini Service Logic
 # ============================================================================
 
 
@@ -149,6 +173,8 @@ def test_mock_transcription_service_multilingual(tmp_path: Path):
     assert "speech recognition test" in res_en["text"]
     assert res_en["duration"] > 0
     assert len(res_en["segments"]) >= 1
+    assert res_en["model"] == "gemini-3.5-transcribe"
+    assert res_en["device"] == "cloud"
 
     # Tamil
     res_ta = mock_svc.transcribe(audio_file, language="tamil")
@@ -176,19 +202,249 @@ def test_mock_transcription_service_exception():
         mock_svc.transcribe("dummy.wav")
 
 
+def test_gemini_service_missing_api_key(monkeypatch):
+    """Verify GeminiTranscriptionService raises MissingAPIKeyError when API key is missing."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    svc = GeminiTranscriptionService(api_key=None)
+    with pytest.raises(MissingAPIKeyError, match="Gemini API key is not configured"):
+        svc._get_client()
+
+
+def test_gemini_service_model_resolution_and_override(monkeypatch):
+    """Verify GeminiTranscriptionService resolves 'gemini-3.5-transcribe' by default and honors overrides."""
+    monkeypatch.delenv("GEMINI_STT_MODEL", raising=False)
+    svc_default = GeminiTranscriptionService(api_key="mock_key")
+    assert svc_default.model_name == DEFAULT_GEMINI_STT_MODEL
+
+    monkeypatch.setenv("GEMINI_STT_MODEL", "gemini-custom-transcribe")
+    svc_env = GeminiTranscriptionService(api_key="mock_key")
+    assert svc_env.model_name == "gemini-custom-transcribe"
+
+    svc_explicit = GeminiTranscriptionService(api_key="mock_key", model_name="gemini-explicit-model")
+    assert svc_explicit.model_name == "gemini-explicit-model"
+
+
+def test_gemini_service_nonexistent_file():
+    svc = GeminiTranscriptionService(api_key="mock_key")
+    with pytest.raises(FileNotFoundError, match="was not found"):
+        svc.transcribe("nonexistent_speech_file.wav")
+
+
+def test_gemini_service_unsupported_audio_format(tmp_path: Path):
+    text_file = tmp_path / "notes.txt"
+    text_file.write_text("Hello world")
+    svc = GeminiTranscriptionService(api_key="mock_key")
+    with pytest.raises(TranscriptionError, match="Unsupported audio format"):
+        svc.transcribe(text_file)
+
+
+def test_gemini_service_mocked_transcription_english(tmp_path: Path):
+    """Verify standard English transcription path with mocked Google GenAI client."""
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.4))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock()
+    mock_file.name = "files/test_audio_123"
+    mock_file.uri = "https://generativelanguage.googleapis.com/v1beta/files/test_audio_123"
+    mock_file.mime_type = "audio/wav"
+    mock_client.files.upload.return_value = mock_file
+
+    mock_interaction = MagicMock()
+    mock_interaction.status = "completed"
+    mock_interaction.output_text = "What are the main features of a voice assistant?"
+    mock_client.interactions.create.return_value = mock_interaction
+
+    svc._client = mock_client
+
+    result = svc.transcribe(audio_file, language="english")
+
+    assert result["text"] == "What are the main features of a voice assistant?"
+    assert result["language"] == "English"
+    assert result["language_code"] == "en"
+    assert result["duration"] > 0
+    assert len(result["segments"]) == 1
+    assert result["model"] == "gemini-3.5-transcribe"
+    assert result["device"] == "cloud"
+
+    # Verify upload was called with correct mime type
+    mock_client.files.upload.assert_called_once()
+    # Verify interactions.create was called with audio input
+    mock_client.interactions.create.assert_called_once()
+    call_kwargs = mock_client.interactions.create.call_args[1]
+    assert call_kwargs["model"] == "gemini-3.5-transcribe"
+    assert call_kwargs["input"][0]["type"] == "audio"
+    assert call_kwargs["input"][0]["uri"] == mock_file.uri
+    # Verify remote file cleanup was invoked
+    mock_client.files.delete.assert_called_once_with(name=mock_file.name)
+
+
+def test_gemini_service_mocked_transcription_tamil(tmp_path: Path):
+    """Verify Tamil transcription and script detection with mocked Google GenAI client."""
+    audio_file = tmp_path / "tamil_test.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.3))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock()
+    mock_file.name = "files/tamil_123"
+    mock_file.uri = "https://example.com/ta"
+    mock_file.mime_type = "audio/wav"
+    mock_client.files.upload.return_value = mock_file
+
+    mock_interaction = MagicMock(
+        status="completed",
+        output_text="எனக்கு குரல் உதவியாளரின் முக்கிய அம்சங்களை விளக்கவும்.",
+    )
+    mock_client.interactions.create.return_value = mock_interaction
+    svc._client = mock_client
+
+    # Explicit language
+    res_explicit = svc.transcribe(audio_file, language="tamil")
+    assert res_explicit["language"] == "Tamil"
+    assert res_explicit["language_code"] == "ta"
+    assert "குரல்" in res_explicit["text"]
+    assert "உதவியாளரின்" in res_explicit["text"]
+
+    # Auto language detection
+    res_auto = svc.transcribe(audio_file, language="auto")
+    assert res_auto["language"] == "Tamil"
+    assert res_auto["language_code"] == "ta"
+    assert "குரல்" in res_auto["text"]
+
+
+def test_gemini_service_mocked_transcription_hindi(tmp_path: Path):
+    """Verify Hindi transcription and script detection with mocked Google GenAI client."""
+    audio_file = tmp_path / "hindi_test.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.3))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock()
+    mock_file.name = "files/hindi_123"
+    mock_file.uri = "https://example.com/hi"
+    mock_file.mime_type = "audio/wav"
+    mock_client.files.upload.return_value = mock_file
+
+    mock_interaction = MagicMock(
+        status="completed",
+        output_text="मुझे बहुभाषी वॉइस असिस्टेंट की मुख्य विशेषताएं बताइए।",
+    )
+    mock_client.interactions.create.return_value = mock_interaction
+    svc._client = mock_client
+
+    res = svc.transcribe(audio_file, language="hindi")
+    assert res["language"] == "Hindi"
+    assert res["language_code"] == "hi"
+    assert "वॉइस असिस्टेंट" in res["text"]
+
+
+def test_gemini_service_api_failure_handling(tmp_path: Path):
+    """Verify API exceptions are caught and wrapped into TranscriptionError."""
+    audio_file = tmp_path / "fail.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.2))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock(name="files/fail_123", uri="https://example.com/f", mime_type="audio/wav")
+    mock_client.files.upload.return_value = mock_file
+    mock_client.interactions.create.side_effect = RuntimeError("Quota exceeded or connection error")
+
+    svc._client = mock_client
+
+    with pytest.raises(TranscriptionError, match="Gemini transcription API call failed"):
+        svc.transcribe(audio_file)
+
+    # Remote file cleanup should still have been called in finally block
+    mock_client.files.delete.assert_called_once_with(name=mock_file.name)
+
+
+def test_gemini_service_api_key_redaction(tmp_path: Path):
+    """Verify sensitive API key is redacted from exception messages."""
+    audio_file = tmp_path / "redact.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.2))
+
+    secret_key = "AIzaSySecretTestingKey123456789"
+    svc = GeminiTranscriptionService(api_key=secret_key)
+
+    mock_client = MagicMock()
+    mock_client.files.upload.side_effect = RuntimeError(f"Error connecting with key {secret_key}")
+    svc._client = mock_client
+
+    with pytest.raises(TranscriptionError) as exc_info:
+        svc.transcribe(audio_file)
+
+    err_str = str(exc_info.value)
+    assert secret_key not in err_str
+    assert "[REDACTED_API_KEY]" in err_str
+
+
+def test_gemini_service_prompt_forwarding(tmp_path: Path):
+    """Verify prompt is forwarded as custom vocabulary to bias speech recognition."""
+    audio_file = tmp_path / "prompt_test.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.2))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock(name="files/p1", uri="https://example.com/p", mime_type="audio/wav")
+    mock_client.files.upload.return_value = mock_file
+
+    mock_interaction = MagicMock(status="completed", output_text="Recognized text")
+    mock_client.interactions.create.return_value = mock_interaction
+    svc._client = mock_client
+
+    svc.transcribe(audio_file, prompt="speech recognition, neural acoustics")
+
+    call_kwargs = mock_client.interactions.create.call_args[1]
+    cfg = call_kwargs.get("generation_config", {})
+    trans_cfg = cfg.get("transcription_config", {})
+    assert "custom_vocabulary" in trans_cfg
+    assert "speech recognition" in trans_cfg["custom_vocabulary"]
+    assert "neural acoustics" in trans_cfg["custom_vocabulary"]
+
+
+def test_gemini_service_multimodal_fallback_branch(tmp_path: Path):
+    """Verify general audio-understanding fallback path when a multimodal model is configured."""
+    audio_file = tmp_path / "multimodal.wav"
+    audio_file.write_bytes(make_synthetic_wav(0.2))
+
+    svc = GeminiTranscriptionService(api_key="mock_gemini_key", model_name="gemini-2.5-flash")
+
+    mock_client = MagicMock()
+    mock_file = MagicMock(name="files/m1", uri="https://example.com/m", mime_type="audio/wav")
+    mock_client.files.upload.return_value = mock_file
+
+    mock_response = MagicMock(text="Multimodal transcription result")
+    mock_client.models.generate_content.return_value = mock_response
+    svc._client = mock_client
+
+    res = svc.transcribe(audio_file, language="en")
+    assert res["text"] == "Multimodal transcription result"
+    mock_client.models.generate_content.assert_called_once()
+    mock_client.files.delete.assert_called_once_with(name=mock_file.name)
+
+
+# ============================================================================
+# Unit Tests: Whisper Service Backward Compatibility
+# ============================================================================
+
+
 def test_whisper_service_model_resolution_and_override(monkeypatch):
     """Verify Whisper resolves 'small' as default when WHISPER_MODEL_SIZE is absent, and honors overrides."""
-    # 1. When absent
     monkeypatch.delenv("WHISPER_MODEL_SIZE", raising=False)
     svc_default = WhisperTranscriptionService()
     assert svc_default.model_name == "small"
 
-    # 2. When environment override is provided
     monkeypatch.setenv("WHISPER_MODEL_SIZE", "base")
     svc_env = WhisperTranscriptionService()
     assert svc_env.model_name == "base"
 
-    # 3. When explicit constructor argument is passed
     svc_explicit = WhisperTranscriptionService(model_name="medium")
     assert svc_explicit.model_name == "medium"
 
@@ -206,6 +462,7 @@ def test_whisper_service_model_load_failure(monkeypatch):
         raise RuntimeError("Model download failed: network unavailable")
 
     import whisper
+
     monkeypatch.setattr(whisper, "load_model", mock_load_model)
 
     with pytest.raises(TranscriptionError, match="Failed to load Whisper model"):
@@ -218,7 +475,6 @@ def test_whisper_service_thread_safety(tmp_path: Path):
     audio_file = tmp_path / "thread_test.wav"
     audio_file.write_bytes(make_synthetic_wav(0.1))
 
-    # Mock _get_model to avoid downloading weights in unit test
     class FakeModel:
         def transcribe(self, audio, **kwargs):
             return {
@@ -258,7 +514,7 @@ def test_whisper_service_thread_safety(tmp_path: Path):
 
 @pytest.fixture
 def mock_voice_client():
-    mock_svc = MockTranscriptionService()
+    mock_svc = MockTranscriptionService(model_name="gemini-3.5-transcribe", device="cloud")
     app.dependency_overrides[get_transcription_service] = lambda: mock_svc
 
     with TestClient(app) as client:
@@ -283,8 +539,8 @@ def test_api_transcribe_success_wav(mock_voice_client):
     assert data["language_code"] == "en"
     assert data["duration"] == 2.50
     assert len(data["segments"]) == 1
-    assert data["model"] == "mock-whisper"
-    assert data["device"] == "cpu"
+    assert data["model"] == "gemini-3.5-transcribe"
+    assert data["device"] == "cloud"
 
 
 def test_api_transcribe_multilingual_tamil(mock_voice_client):
@@ -410,6 +666,7 @@ def test_api_transcribe_oversized_file_rejected(mock_voice_client, monkeypatch):
     client, _ = mock_voice_client
     # Temporarily set max size to 1 KB for test
     import backend.app.main as main_module
+
     monkeypatch.setattr(main_module, "MAX_AUDIO_SIZE_BYTES", 1024)
 
     large_bytes = b"RIFF" + b"\x00" * 4 + b"WAVE" + (b"\x00" * 2048)
@@ -440,9 +697,8 @@ def test_api_transcribe_temp_file_cleanup(mock_voice_client):
     client, mock_svc = mock_voice_client
     wav_bytes = make_synthetic_wav(0.2)
 
-    temp_dir = Path(tempfile.gettempdir()) / "whisper_uploads"
+    temp_dir = Path(tempfile.gettempdir()) / "transcribe_uploads"
 
-    # Capture the temporary file path created during transcription
     temp_files_before = set(temp_dir.glob("*")) if temp_dir.exists() else set()
 
     res = client.post(
@@ -452,7 +708,6 @@ def test_api_transcribe_temp_file_cleanup(mock_voice_client):
     assert res.status_code == 200
 
     temp_files_after = set(temp_dir.glob("*")) if temp_dir.exists() else set()
-    # Ensure no new residual file was left behind
     assert temp_files_after == temp_files_before
 
 
@@ -462,7 +717,7 @@ def test_api_transcribe_temp_file_cleanup_on_error(mock_voice_client):
     mock_svc.raise_exception = TranscriptionError("Crash during transcription")
     wav_bytes = make_synthetic_wav(0.2)
 
-    temp_dir = Path(tempfile.gettempdir()) / "whisper_uploads"
+    temp_dir = Path(tempfile.gettempdir()) / "transcribe_uploads"
     temp_files_before = set(temp_dir.glob("*")) if temp_dir.exists() else set()
 
     res = client.post(
@@ -491,4 +746,3 @@ def test_real_storage_directories_unpolluted_by_voice_tests():
         for f in doc_files
     )
     assert all(f == ".gitkeep" or f in ("index.faiss", "metadata.json", "index_info.json") for f in idx_files)
-

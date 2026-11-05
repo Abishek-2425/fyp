@@ -1,11 +1,28 @@
-"""Whisper Speech-to-Text Transcription Service for Multilingual Voice Assistant."""
+"""Speech-to-Text Transcription Service powered by Google Gemini API (gemini-3.5-transcribe)."""
 
 import os
 from pathlib import Path
+import re
+import subprocess
 import threading
 from typing import Any, Dict, List, Optional, Protocol, Tuple
+import wave
 
-# Supported audio configurations
+# Ensure project-root .env is loaded if available
+try:
+    from dotenv import load_dotenv
+
+    _project_root = Path(__file__).resolve().parent.parent.parent
+    _env_path = _project_root / ".env"
+    if _env_path.is_file():
+        load_dotenv(dotenv_path=_env_path)
+    else:
+        load_dotenv()
+except ImportError:
+    pass
+
+# Supported speech models and limits
+DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-transcribe"
 DEFAULT_WHISPER_MODEL = "small"
 MAX_AUDIO_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
 
@@ -16,6 +33,15 @@ SUPPORTED_AUDIO_EXTENSIONS = {
     ".ogg",
     ".flac",
     ".webm",
+}
+
+AUDIO_MIME_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mp3",
+    ".m4a": "audio/m4a",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
 }
 
 SUPPORTED_AUDIO_LANGUAGES = {
@@ -35,11 +61,19 @@ LANGUAGE_CODE_MAP = {
     "Auto": None,
 }
 
-WHISPER_CODE_TO_TITLE = {
+LANGUAGE_BCP47_MAP = {
+    "en": "en-US",
+    "ta": "ta-IN",
+    "hi": "hi-IN",
+}
+
+CODE_TO_LANGUAGE_TITLE = {
     "en": "English",
     "ta": "Tamil",
     "hi": "Hindi",
 }
+
+WHISPER_CODE_TO_TITLE = CODE_TO_LANGUAGE_TITLE
 
 
 def validate_audio_signature(header: bytes, extension: str) -> bool:
@@ -96,8 +130,65 @@ def validate_language(lang: Optional[str]) -> Tuple[Optional[str], str]:
     )
 
 
+def detect_script_language(text: str) -> Tuple[str, str]:
+    """Detect script language from text characters (Tamil, Hindi, or English default)."""
+    if not text or not str(text).strip():
+        return "en", "English"
+    if re.search(r"[\u0b80-\u0bff]", text):
+        return "ta", "Tamil"
+    if re.search(r"[\u0900-\u097f]", text):
+        return "hi", "Hindi"
+    return "en", "English"
+
+
+def get_audio_duration(audio_path: Path | str) -> float:
+    """Extract audio duration in seconds from audio file, falling back gracefully to 0.0."""
+    path = Path(audio_path)
+    if not path.is_file():
+        return 0.0
+
+    ext = path.suffix.lower().strip()
+    if ext == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                if rate > 0:
+                    return round(frames / float(rate), 2)
+        except Exception:
+            pass
+
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return round(float(res.stdout.strip()), 2)
+    except Exception:
+        pass
+
+    return 0.0
+
+
 class TranscriptionError(RuntimeError):
     """Raised when audio transcription fails."""
+    pass
+
+
+class MissingAPIKeyError(TranscriptionError, ValueError):
+    """Raised when GEMINI_API_KEY is missing or empty."""
     pass
 
 
@@ -115,8 +206,184 @@ class BaseTranscriptionService(Protocol):
         ...
 
 
+class GeminiTranscriptionService:
+    """Production speech transcription service powered by Google Gemini API (gemini-3.5-transcribe)."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model_name = (
+            model_name or os.getenv("GEMINI_STT_MODEL") or DEFAULT_GEMINI_STT_MODEL
+        )
+        self.timeout_seconds = timeout_seconds
+        self._client = None
+        self._lock = threading.RLock()
+
+    def _get_client(self):
+        """Lazy thread-safe initialization of Google GenAI client."""
+        current_api_key = self.api_key or os.getenv("GEMINI_API_KEY")
+        if not current_api_key or not current_api_key.strip():
+            raise MissingAPIKeyError(
+                "Gemini API key is not configured. Set the GEMINI_API_KEY environment variable."
+            )
+        if self._client is None or self.api_key != current_api_key:
+            with self._lock:
+                if self._client is None or self.api_key != current_api_key:
+                    try:
+                        from google import genai
+
+                        self.api_key = current_api_key.strip()
+                        self._client = genai.Client(api_key=self.api_key)
+                    except Exception as exc:
+                        raise TranscriptionError(
+                            f"Failed to initialize Google GenAI client: {exc}"
+                        ) from exc
+        return self._client
+
+    def transcribe(
+        self,
+        audio_path: Path | str,
+        language: Optional[str] = None,
+        prompt: Optional[str] = None,
+        temperature: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Transcribe an audio file using Google Gemini API."""
+        path = Path(audio_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Audio file '{path.name}' was not found.")
+
+        ext = path.suffix.lower().strip()
+        if ext not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise TranscriptionError(
+                f"Unsupported audio format '{ext}'. Supported formats are: {', '.join(sorted(SUPPORTED_AUDIO_EXTENSIONS))}."
+            )
+
+        target_code, canonical_lang = validate_language(language)
+        duration = get_audio_duration(path)
+        mime_type = AUDIO_MIME_TYPES.get(ext, "audio/wav")
+
+        client = self._get_client()
+
+        uploaded_file = None
+        try:
+            try:
+                uploaded_file = client.files.upload(
+                    file=str(path),
+                    config={"mime_type": mime_type},
+                )
+            except Exception as upload_err:
+                err_msg = str(upload_err)
+                if self.api_key and self.api_key in err_msg:
+                    err_msg = err_msg.replace(self.api_key, "[REDACTED_API_KEY]")
+                raise TranscriptionError(f"Failed to upload audio file to Gemini: {err_msg}") from upload_err
+
+            # Dedicated transcription models use Interactions API
+            if "transcribe" in self.model_name.lower():
+                transcription_config = {}
+                if target_code is not None:
+                    bcp47_code = LANGUAGE_BCP47_MAP.get(target_code, target_code)
+                    transcription_config["language_codes"] = [bcp47_code]
+
+                if prompt and str(prompt).strip():
+                    vocab = [w.strip() for w in str(prompt).split(",") if w.strip()]
+                    if not vocab:
+                        vocab = [str(prompt).strip()]
+                    transcription_config["custom_vocabulary"] = vocab[:100]
+
+                generation_config = {}
+                if transcription_config:
+                    generation_config["transcription_config"] = transcription_config
+
+                try:
+                    interaction = client.interactions.create(
+                        model=self.model_name,
+                        input=[
+                            {
+                                "type": "audio",
+                                "uri": uploaded_file.uri,
+                                "mime_type": getattr(uploaded_file, "mime_type", None) or mime_type,
+                            }
+                        ],
+                        timeout=self.timeout_seconds,
+                        **( {"generation_config": generation_config} if generation_config else {} ),
+                    )
+                except Exception as api_err:
+                    err_msg = str(api_err)
+                    if self.api_key and self.api_key in err_msg:
+                        err_msg = err_msg.replace(self.api_key, "[REDACTED_API_KEY]")
+                    raise TranscriptionError(f"Gemini transcription API call failed: {err_msg}") from api_err
+
+                status_str = getattr(interaction, "status", "completed")
+                if status_str in ("failed", "error"):
+                    errors = getattr(interaction, "errors", None)
+                    raise TranscriptionError(f"Gemini transcription failed with status '{status_str}': {errors}")
+
+                raw_text = (getattr(interaction, "output_text", None) or "").strip()
+            else:
+                # Multimodal general audio understanding fallback path
+                try:
+                    lang_instruction = (
+                        f"in {canonical_lang} script"
+                        if target_code is not None
+                        else "in its original spoken language"
+                    )
+                    response = client.models.generate_content(
+                        model=self.model_name,
+                        contents=[
+                            uploaded_file,
+                            f"Transcribe this speech audio verbatim {lang_instruction}. Do not translate. Output ONLY the transcription text with no additional commentary.",
+                        ],
+                    )
+                    raw_text = (getattr(response, "text", None) or "").strip()
+                except Exception as api_err:
+                    err_msg = str(api_err)
+                    if self.api_key and self.api_key in err_msg:
+                        err_msg = err_msg.replace(self.api_key, "[REDACTED_API_KEY]")
+                    raise TranscriptionError(f"Gemini audio generation call failed: {err_msg}") from api_err
+
+        finally:
+            if uploaded_file and hasattr(uploaded_file, "name") and uploaded_file.name:
+                try:
+                    client.files.delete(name=uploaded_file.name)
+                except Exception:
+                    pass
+
+        # Language identification
+        if target_code is not None:
+            detected_title = canonical_lang
+            detected_code = target_code
+        else:
+            detected_code, detected_title = detect_script_language(raw_text)
+
+        # Build segments list conforming to API schema
+        segments = []
+        if raw_text:
+            segments.append(
+                {
+                    "id": 0,
+                    "start": 0.0,
+                    "end": round(duration, 2),
+                    "text": raw_text,
+                }
+            )
+
+        return {
+            "text": raw_text,
+            "language": detected_title,
+            "language_code": detected_code,
+            "duration": round(duration, 2),
+            "segments": segments,
+            "model": self.model_name,
+            "device": "cloud",
+        }
+
+
 class WhisperTranscriptionService:
-    """Production transcription service powered by OpenAI Whisper."""
+    """Legacy local transcription service powered by OpenAI Whisper (retained for fallback and evaluation)."""
 
     def __init__(
         self,
@@ -226,6 +493,8 @@ class MockTranscriptionService:
         custom_text: Optional[str] = None,
         custom_language: Optional[str] = None,
         raise_exception: Optional[Exception] = None,
+        model_name: str = DEFAULT_GEMINI_STT_MODEL,
+        device: str = "cloud",
     ) -> None:
         self.custom_text = custom_text
         self.custom_language = custom_language
@@ -233,8 +502,9 @@ class MockTranscriptionService:
         self.last_audio_path: Optional[str] = None
         self.last_language: Optional[str] = None
         self.last_prompt: Optional[str] = None
-        self.model_name = "mock-whisper"
-        self.device = "cpu"
+        self.last_temperature: float = 0.0
+        self.model_name = model_name
+        self.device = device
 
     def transcribe(
         self,
@@ -246,6 +516,7 @@ class MockTranscriptionService:
         self.last_audio_path = str(audio_path)
         self.last_language = language
         self.last_prompt = prompt
+        self.last_temperature = temperature
 
         if self.raise_exception:
             raise self.raise_exception
@@ -286,14 +557,19 @@ _transcription_service_instance: Optional[BaseTranscriptionService] = None
 
 def create_transcription_service(
     model_name: Optional[str] = None,
-    device: Optional[str] = None,
+    api_key: Optional[str] = None,
+    timeout_seconds: float = 60.0,
 ) -> BaseTranscriptionService:
-    """Factory creating a configured WhisperTranscriptionService instance."""
-    return WhisperTranscriptionService(model_name=model_name, device=device)
+    """Factory creating a configured GeminiTranscriptionService instance."""
+    return GeminiTranscriptionService(
+        model_name=model_name,
+        api_key=api_key,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def get_transcription_service() -> BaseTranscriptionService:
-    """Singleton getter for WhisperTranscriptionService."""
+    """Singleton getter for GeminiTranscriptionService."""
     global _transcription_service_instance
     if _transcription_service_instance is None:
         _transcription_service_instance = create_transcription_service()
@@ -301,19 +577,26 @@ def get_transcription_service() -> BaseTranscriptionService:
 
 
 __all__ = [
+    "DEFAULT_GEMINI_STT_MODEL",
     "DEFAULT_WHISPER_MODEL",
     "MAX_AUDIO_SIZE_BYTES",
     "SUPPORTED_AUDIO_EXTENSIONS",
+    "AUDIO_MIME_TYPES",
     "SUPPORTED_AUDIO_LANGUAGES",
     "LANGUAGE_CODE_MAP",
+    "LANGUAGE_BCP47_MAP",
+    "CODE_TO_LANGUAGE_TITLE",
     "WHISPER_CODE_TO_TITLE",
     "validate_audio_signature",
     "validate_language",
+    "detect_script_language",
+    "get_audio_duration",
     "TranscriptionError",
+    "MissingAPIKeyError",
     "BaseTranscriptionService",
+    "GeminiTranscriptionService",
     "WhisperTranscriptionService",
     "MockTranscriptionService",
     "create_transcription_service",
     "get_transcription_service",
 ]
-
