@@ -302,7 +302,7 @@ export default function Home() {
 
                 <button
                   type="submit"
-                  disabled={!textQuery.trim() || isLoading}
+                  disabled={isLoading}
                   className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />

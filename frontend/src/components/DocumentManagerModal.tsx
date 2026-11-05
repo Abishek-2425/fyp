@@ -45,9 +45,11 @@ export function DocumentManagerModal({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const fetchData = async () => {
+  const fetchData = async (keepMessage = false) => {
     setIsLoading(true);
-    setStatusMessage(null);
+    if (!keepMessage) {
+      setStatusMessage(null);
+    }
     try {
       const [docsRes, statusRes] = await Promise.all([
         listDocuments(),
@@ -107,13 +109,12 @@ export function DocumentManagerModal({
       // 2. Automatically index into FAISS
       await indexDocument(uploadRes.document_id);
 
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      await fetchData(true);
       setStatusMessage({
         type: "success",
         text: `Successfully uploaded and indexed "${file.name}"!`,
       });
-
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      await fetchData();
       if (onIndexChanged) onIndexChanged();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Document upload failed.";
@@ -128,11 +129,11 @@ export function DocumentManagerModal({
     setStatusMessage(null);
     try {
       const res = await indexDocument(docId);
+      await fetchData(true);
       setStatusMessage({
         type: "success",
         text: `Indexed "${filename}": ${res.chunks_indexed} chunks added.`,
       });
-      await fetchData();
       if (onIndexChanged) onIndexChanged();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Indexing failed.";
@@ -151,11 +152,11 @@ export function DocumentManagerModal({
     setStatusMessage(null);
     try {
       await deleteDocument(docId);
+      await fetchData(true);
       setStatusMessage({
         type: "success",
         text: `Deleted "${filename}" from storage and vector database.`,
       });
-      await fetchData();
       if (onIndexChanged) onIndexChanged();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to delete document.";
@@ -174,7 +175,7 @@ export function DocumentManagerModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
       <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col shadow-xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-50/50">
@@ -298,7 +299,7 @@ export function DocumentManagerModal({
                 <span>Indexed Documents ({documents.length})</span>
               </h3>
               <button
-                onClick={fetchData}
+                onClick={() => fetchData()}
                 disabled={isLoading}
                 className="flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 transition-colors"
               >
