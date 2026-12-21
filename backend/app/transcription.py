@@ -559,8 +559,18 @@ def create_transcription_service(
     model_name: Optional[str] = None,
     api_key: Optional[str] = None,
     timeout_seconds: float = 60.0,
+    engine: Optional[str] = None,
 ) -> BaseTranscriptionService:
-    """Factory creating a configured GeminiTranscriptionService instance."""
+    """Factory creating the configured transcription service.
+
+    The engine is chosen by the ``engine`` argument or the ``STT_ENGINE`` environment
+    variable: ``gemini`` (default, cloud) or ``whisper`` (local).
+    """
+    chosen = (engine or os.getenv("STT_ENGINE") or "gemini").strip().lower()
+    if chosen == "whisper":
+        return WhisperTranscriptionService()
+    if chosen != "gemini":
+        raise ValueError(f"Unsupported STT_ENGINE '{chosen}'. Use 'gemini' or 'whisper'.")
     return GeminiTranscriptionService(
         model_name=model_name,
         api_key=api_key,
